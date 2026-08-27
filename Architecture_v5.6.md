@@ -23,12 +23,12 @@
    每个 Assignment 绑定独立 Session/Run、明确文件范围和验收标准。并行 Executor 使用独立工作树、分支、补丁或产物目录，不能直接争用同一工作树。
 3. **摘要与证据驱动 (Summary & Evidence Driven)**
    状态总线只存状态、摘要、证据索引和 Digest；大产物与日志放在任务文件夹，敏感信息不得进入回执或状态。
-4. **渐进式两层 DAG (Progressive Two-Layer DAG)**
-   FULL 模式先建立 Research DAG，再随已验证研究结果用 `DAG_Update` 增量建立 Delivery DAG；部分研究完成即可安全解锁无争议节点。
+4. **两层 DAG 与一次性 Frozen Delivery Manifest (Two-Layer DAG & One-Shot Frozen Delivery Manifest)**
+   FULL 模式先建立 Research DAG，并在 **全部 RES 节点 `accepted` 之后** 由 Main 一次性编译并冻结 Frozen Delivery Manifest（EXE 授权、DBG 映射、并行 wave、Integration predicate、Judge gate）。禁止旧式 Progressive Unlock：不得在部分 RES 未回时提前解锁或编译 Delivery。
 5. **动态模型适配 (Dynamic Model Allocation)**
    从部署时实际可用模型动态发现并建立价格、上下文、推理、代码、速度、稳定性与工具能力画像，不预设 Provider 或模型 ID。
-6. **局部自愈与两级熔断 (Local Recovery & Two-Level Circuit Breaking)**
-   失败按 `Task_ID + Subtask_ID + Stage + Root_Cause_Signature` 隔离计数，先进行最多 3 次执行链重试，再退回 Researcher 进行最多 3 次实质修订；不影响无依赖链路。
+6. **局部自愈、失败分类与两级熔断 (Local Recovery, Failure Taxonomy & Two-Level Circuit Breaking)**
+   失败按 `Task_ID + Subtask_ID + Stage + Root_Cause_Signature` 隔离计数，先进行最多 3 次执行链重试，再退回 Researcher 进行最多 3 次实质修订；不影响无依赖链路。每个失败回执必须标注 `failure_class`（`PROVIDER_RUNTIME` / `CONTEXT_OR_TIMEOUT` / `WORKDIR_ROUTING` / `TOOL_OR_SESSION` / `BUDGET_EXCEEDED` / `RECEIPT_PROTOCOL` / `SCOPE_VIOLATION` / `IMPLEMENTATION_DEFECT`）并给出证据与动作映射，Main 据此路由而非统一 rematch。
 7. **运行时可验证 (Runtime Verifiability)**
    静态角色/config 不等于已启用。配置后必须真实调用非 Main Agent，以 Assignment、Session/Run、回执和 Main 写入证据证明调度有效。
 8. **长期记忆最小化 (Minimal Durable Memory)**
@@ -42,9 +42,9 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **调度中心 (Main)** | `main` | 分流、评分、两层 DAG、Assignment、回执验证、串行状态提交、恢复、归档 | 唯一可写 `state.md` | 状态、调度与验收记录 |
 | **研究池 (Researcher)** | `res_1~3` | 需求/边界、方案/接口、风险/验收研究 | 只读 | 研究结果、`State_Patch` |
-| **执行池 (Executor)** | `exe_1~3` | 隔离实现、工具执行、测试与产物生成 | 只读状态；仅改授权产物 | 产物、证据、`State_Patch` |
+| **执行池 (Executor)** | `exe_1~3` | 隔离实现、工具执行、产物生成 + 最多 2 项 bounded completion smoke | 只读状态；仅改授权产物 | 产物、证据、`State_Patch` |
 | **调试池 (Debugger)** | `dbg_1~3` | 逻辑、边界、性能、安全与回归检查 | 只读 | 质检回执、`State_Patch` |
-| **集成角色 (Integration)** | 动态节点 | 独占集成产物、冲突仲裁、合并 | 只读状态；独占集成范围 | 集成产物与回执 |
+| **集成角色 (Integration)** | 由 Executor 承担的动态节点 | 独占集成产物、冲突仲裁、合并 | 只读状态；独占集成范围 | 集成产物与回执 |
 | **仲裁员 (Judge)** | 默认 1 个 | 独立完成门控与最终裁决 | 只读 | `PASS/REJECTED` 回执 |
 
 **职能池并发上限：** Researcher 最多 3；Executor 最多 3（`openclaw_native`、`claude_code`、`codex` 合计）；Debugger 最多 3；Integration 最多 3，但同一集成产物仅 1 个有效节点；Judge 最多 3 个实例，同一任务最终裁决默认仅激活 1 个。实际并发为 READY 节点数、可用 Agent 数、池上限三者最小值；不另设模型级并发限制。
@@ -82,8 +82,8 @@ Main 由 `New_Task_Flag = TRUE` 或用户新请求识别新任务，不得仅因
 阈值：`0–2 → MAIN_ONLY`；`3–5 → MINIMAL`；`≥6 → FULL`。
 
 - **MAIN_ONLY**：Main 直接处理，做风险匹配的最小验证；不派发任何子 Agent，任务在 Main 自身 Session 内完成。
-- **MINIMAL**：轻量 Matrix 路径。Main **跳过 Research DAG**，直接建立 Delivery DAG 并派发真实非 Main 角色（EXE-* 等）；Research DAG 在此模式下不强制，但 Delivery DAG 必须存在，Main 不得在自身 Session 内代替 EXE/DBG 产出专家产物。MINIMAL 链路为：Main 分流/模型分配 → Delivery DAG（EXE-* → DBG-*（按风险）→ Integration（按需）→ Judge（按风险））。必须记录 Assignment、模型分配与验收证据；DBG 与 Judge 按风险裁定是否激活，但不得完全省略 EXE 节点。
-- **FULL**：强制 Research DAG → Delivery DAG 两层结构、Debugger 与 Judge，Main 不得在自身 Session 代做完整专家工作。**FULL 任务必须先显式建立并保留 Research DAG，待 RES 节点 PASS 后再通过 `DAG_Update` 增量建立 Delivery DAG；禁止跳过 Research DAG 直接进入 Delivery DAG。**
+- **MINIMAL**：轻量 Matrix 路径。Main **跳过 Research DAG**，直接建立 Frozen Delivery Manifest 并派发真实非 Main 角色（EXE-* 等）；Research DAG 在此模式下不强制，但 Frozen Delivery Manifest 必须存在，Main 不得在自身 Session 内代替 EXE/DBG 产出专家产物。MINIMAL 链路为：Main 分流/模型分配 → Frozen Delivery Manifest（EXE-* → DBG-*（按风险）→ Integration（按需）→ Judge（按风险））。必须记录 Assignment、模型分配与验收证据；DBG 与 Judge 按风险裁定是否激活，但不得完全省略 EXE 节点。
+- **FULL**：强制 Research DAG → 一次性 Frozen Delivery Manifest → Debugger 与 Judge，Main 不得在自身 Session 代做完整专家工作。**FULL 任务必须先显式建立并保留 Research DAG，待全部 RES 节点 `accepted` 后，由 Main 一次性编译并冻结 Frozen Delivery Manifest；禁止旧式 Progressive Unlock（部分 RES 提前解锁 Delivery），禁止跳过 Research DAG 直接进入 Delivery。**
 
 FULL 的 Researcher 数量：`6–7` 分为 1 个，`8–10` 分为 2 个并行，`≥11` 分为 3 个并行。跨专业、争议方案、高风险多路径或用户要求可上调但不超过 3；低于建议数量须记录原因。
 
@@ -210,15 +210,16 @@ FULL 使用两层 DAG：
 
 ```text
 Research DAG:  RES-1 || RES-2 || RES-3
-                         ↓ Main 验证每份回执
-Delivery DAG:  EXE-* → DBG-* → INTEGRATION(按需) → REGRESSION(按需) → JUDGE
+                         ↓ Main 验证每份回执，串行写入
+【all-RES accepted 屏障】→ Main 一次性编译并冻结 Frozen Delivery Manifest
+Delivery:      按 manifest 自动推进 EXE-* → DBG-* → INTEGRATION(按需) → JUDGE
 ```
 
-Researcher 可按需求与边界、技术方案与接口、风险与验收分工。Main 每收到一个有效研究回执就串行写入 Research DAG，并判断是否可通过 `DAG_Update` 提前解锁 Delivery 节点，无需等待同批全部完成。节点派发必须同时满足：用户策略允许、Assignment 已绑定、能力画像通过 hard-filter、预算与并发未超限、证据等级满足该节点最低要求。
+Researcher 可按需求与边界、技术方案与接口、风险与验收分工。Main 每收到一个有效研究回执就串行写入 Research DAG；但 **FULL 模式的 Delivery 编译由 all-RES accepted 屏障统一触发**——只有全部 RES 节点 `Result_Accepted=TRUE` 后，Main 才一次性编译并冻结 Frozen Delivery Manifest，禁止在部分 RES 未回时提前解锁或编译 Delivery。节点派发必须同时满足：用户策略允许、Assignment 已绑定、能力画像通过 hard-filter、预算与并发未超限、证据等级满足该节点最低要求。
 
-Delivery DAG 至少明确实现依赖、Executor 产物路径、`executor_type`、对应 Debugger、并行/串行关系、Integration 是否需要、集成回归范围和 Judge 条件。Main 仅调度依赖满足的 READY 节点，使用真实注册 Agent ID 和独立 Session；采用推送式完成事件，不忙轮询。**交付扇出规则**：RES PASS 后，若多个交付工作之间无依赖关系，必须拆分为独立的并行 EXE 节点同波次派发，禁止将独立交付工作串行合并到单一 EXE 节点。
+**Frozen Delivery Manifest** 是 Delivery 阶段唯一权威，一次性编码：EXE 节点清单（授权章节、`executor_type`、禁止范围、验收标准）、DBG 映射（EXE→DBG）、并行 wave 划分、Integration predicate、Judge gate、`Delivery_Runtime_Model`。**冻结语义**：正常路径按 manifest 自动推进，Main 不逐节点重新设计 Delivery 计划；Main 仅记录、监控、机械派发（non-nested，默认）与处理异常/熔断。Main 仅调度依赖满足的 READY 节点，使用真实注册 Agent ID 和独立 Session；采用推送式完成事件，不忙轮询。**交付扇出规则**：all-RES accepted 后，若多个交付工作之间无依赖关系，必须拆分为独立的并行 EXE 节点同波次派发，禁止将独立交付工作串行合并到单一 EXE 节点。
 
-`DAG_Update` 由 Main 增量维护，不整体重写，最小结构如下：
+`dag_update`（规范字段名，文档中概念标题可写 DAG Update）由 Main 增量维护，不整体重写，最小结构如下：
 
 ```json
 {
@@ -231,6 +232,8 @@ Delivery DAG 至少明确实现依赖、Executor 产物路径、`executor_type`�
   "notes": "<reason>"
 }
 ```
+
+Worker 回执中的 `dag_update` 字段：无变更时填 `null`；若 Worker 需建议 DAG 变更，在此字段提交符合上述结构的增量对象，由 Main 审核后串行应用，Worker 不得直接生效。Coordinator（nested 模式）亦使用同名字段 `dag_update` 提交建议，不得使用其他名称。
 
 节点 ID 创建后不可重命名或复用；重试只增加 Attempt。允许增加节点/边、更新非身份字段、移除未开始节点间的边、取消未开始或已终止节点；禁止删除完成记录、修改 Node ID、将 RUNNING/PASS 改回 READY、移除完成证据、形成环或改变与运行 Assignment 冲突的产物范围。边类型为 `REQUIRES_PASS`、`REQUIRES_COMPLETION`、`INFORMS`。Main 应检查 ID/产物范围冲突、依赖环和运行状态后应用并重算 READY 集。
 
@@ -259,24 +262,71 @@ Delivery DAG 至少明确实现依赖、Executor 产物路径、`executor_type`�
   "result_summary": "<summary>",
   "artifacts": [{"path": "<artifact-path>", "type": "source", "sha256": "<optional-sha256>"}],
   "evidence": [{"type": "test", "summary": "<test-summary>", "path": "<evidence-path>"}],
+  "role_result": "IMPLEMENTED",
+  "failure_class": "NONE",
   "errors": [],
   "next": ["<next-node>"],
+  "dag_update": null,
   "State_Patch": "<complete replacement markdown for target_section>",
   "result_digest": "<sha256-of-canonical-result-payload>"
 }
 ```
 
-必填字段为以上全部字段，包括 `State_Patch` 与 `result_digest`；数组为空时必须为 `[]`。`status` 仅允许 `PASS / FAIL / BLOCKED / CANCELLED`；`executor_type` 仅允许 `openclaw_native / claude_code / codex`。Result Digest 依固定顺序覆盖 Assignment ID、Status、Result Summary、Artifacts、Evidence、Errors、Next 的标准 JSON，Main 必须重算，不信任 Worker 值。`State_Patch` 单独接受范围和内容校验。
+**必填字段**为以上全部字段，包括 `role_result`、`failure_class`、`dag_update`、`State_Patch` 与 `result_digest`；数组为空时必须为 `[]`，`dag_update` 无变更时为 `null`。`status` 仅允许 `PASS / FAIL / BLOCKED / CANCELLED`；`executor_type` 仅允许 `openclaw_native / claude_code / codex`。Result Digest 依固定顺序覆盖 Assignment ID、Status、Result Summary、Artifacts、Evidence、Errors、Next 的标准 JSON，Main 必须重算，不信任 Worker 值。`State_Patch`、`role_result`、`failure_class` 单独接受范围和内容校验，不并入 Digest。
+
+**`role_result` ↔ `status` 确定性映射：**
+
+| 角色 | `status` | `role_result` | `failure_class` |
+|---|---|---|---|
+| Executor (EXE) | `PASS` | `IMPLEMENTED` | `NONE` |
+| Executor (EXE) | `FAIL` | `PARTIAL_IMPLEMENTED` / `FAILED_NEEDS_RETRY` | 具体枚举 |
+| Executor (EXE) | `BLOCKED` | `BLOCKED_NEEDS_INPUT` | 具体枚举 |
+| Executor (EXE) | `CANCELLED` | `CANCELLED` | 具体枚举或 `NONE` |
+| Researcher (RES) | `PASS` | `PLAN_READY` | `NONE` |
+| Researcher (RES) | `FAIL` | `PLAN_FAILED` | 具体枚举 |
+| Researcher (RES) | `BLOCKED` | `PLAN_BLOCKED_NEEDS_INPUT` | 具体枚举 |
+| Researcher (RES) | `CANCELLED` | `CANCELLED` | 具体枚举或 `NONE` |
+| Debugger (DBG) | `PASS` | `QA_PASS` | `NONE` |
+| Debugger (DBG) | `FAIL` | `QA_FAIL` | 具体枚举 |
+| Debugger (DBG) | `BLOCKED` | `BLOCKED_NEEDS_INPUT` | 具体枚举 |
+| Debugger (DBG) | `CANCELLED` | `CANCELLED` | 具体枚举或 `NONE` |
+| Coordinator | `PASS` | `ORCHESTRATED` | `NONE` |
+| Coordinator | `FAIL` | `PARTIAL_LOSS` | 具体枚举 |
+| Coordinator | `BLOCKED` | `BLOCKED_NEEDS_INPUT` | 具体枚举 |
+| Coordinator | `CANCELLED` | `CANCELLED` | 具体枚举或 `NONE` |
+| Judge | `PASS` | `JUDGE_PASS` | `NONE` |
+| Judge | `FAIL` | `JUDGE_REJECTED` | 具体枚举 |
+| Judge | `BLOCKED` | `JUDGE_BLOCKED_NEEDS_INPUT` | 具体枚举 |
+| Judge | `CANCELLED` | `CANCELLED` | 具体枚举或 `NONE` |
+
+**Judge 唯一确定性映射**：`verdict=PASS` → `status=PASS` → `role_result=JUDGE_PASS` → `failure_class=NONE`；`verdict=REJECTED` → `status=FAIL` → `role_result=JUDGE_REJECTED` → `failure_class` 为具体枚举（不得为 `NONE`）。
+
+`failure_class = NONE` 仅用于成功回执。Main 据此路由，不统一 rematch。
 
 Main 拒绝 Task/Subtask/当前 Assignment 不匹配、Agent/Session/Run 不匹配、字段缺失、枚举无效、Digest 不符、产物不存在或 Target/State_Patch 越权的回执。验证流程为：解析 → 身份/Assignment 核对 → 重算 Digest → 重复/冲突/迟到判断 → 检查状态/证据/产物/范围 → 串行写入 `State_Patch` → 记录接受标志与 Digest → 更新节点 → 重算 READY → 派发。若验证通过但能力证据不足以支持后续节点，Main 应 rematch 或降级，而不是默认继续使用同一模型。
 
 每个 Assignment 记录 `Result_Accepted` 与 `Result_Digest`：首次有效完成才接受；同 Assignment 已接受且 Digest 相同，记录 `Duplicate_Event_Ignored`，不写入、不解锁；Digest 不同标记 `RESULT_CONFLICT`，拒绝覆盖并保留冲突证据；旧 Attempt 迟到标记 `LATE_RESULT`，默认不写入、不改变节点，仅保留诊断摘要。
 
-**Executor 隔离与集成：** 每个 Executor 使用 `<task_folder>/artifacts/<subtask-id>/` 或独立工作树/分支/patch；并行 Executor 不得直接改同一工作树。完成回执后停止修改、退出运行并释放工具会话。**EXE 验证边界**：EXE 节点只能做本地完成性检查（如编译通过、冒烟测试、产物存在），并将结果仅作为执行证据（execution evidence）写入回执。**EXE 不得将任何自运行结果标注为 acceptance、QA、validation、PASS gate 或 final verification；此类标注无效且视为越权。** 独立的最终接受验证由 DBG 节点完成，EXE 不得替代 DBG 角色。多产物合并时建立 Integration 节点；全部相关 Executor 完成并退出后，集成者才取得 `<task_folder>/artifacts/INTEGRATION/` 或目标集成范围的独占修改权。前序 Executor 不得再修改，后续修复创建新 Assignment/节点。Integration 后运行跨模块接口、构建和整体行为回归。
+**Executor 隔离与集成：** 每个 Executor 使用 `<task_folder>/artifacts/<subtask-id>/` 或独立工作树/分支/patch；并行 Executor 不得直接改同一工作树。完成回执后停止修改、退出运行并释放工具会话。**EXE 验证边界**：EXE 节点只能做本地完成性检查（`inspect changed files`、`git diff --check`、针对所需术语的 `grep`）以及**最多 2 项 bounded completion smoke（artifact/syntax/build 聚焦）**，并将结果仅作为执行证据（execution evidence）写入回执。**EXE 不得做功能/边界/集成/性能/安全 verify，也不得将任何自运行结果标注为 acceptance、QA、validation、PASS gate 或 final verification；此类标注无效且视为越权。** 独立的最终接受验证由 DBG 节点完成，Judge 做最终裁决；EXE 不得替代 DBG 或 Judge 角色。多产物合并时建立 Integration 节点；全部相关 Executor 完成并退出后，集成者才取得 `<task_folder>/artifacts/INTEGRATION/` 或目标集成范围的独占修改权。前序 Executor 不得再修改，后续修复创建新 Assignment/节点。Integration 后运行跨模块接口、构建和整体行为回归。
 
 实现冲突先受用户要求、安全边界和冻结接口约束；不合规方案直接淘汰。其余按 Main 在任务开始时记录的动态 `Model_Capability_Order`（Tier 1/2/3）仲裁：高能力等级优先，低等级可补充但不可覆盖；同等级交 Judge。Integration 记录双方、模型等级、采用方案和理由。
 
-**局部重试与两级熔断：** 计数键为 `Task_ID + Subtask_ID + Stage + Root_Cause_Signature`。Executor/Debugger/Integration/Regression 失败仅暂停受影响链路，无依赖链继续，依赖失败节点者保持 `BLOCKED_BY_DEPENDENCY`。第一阶段严格为 `Attempt 1（初始）→ Attempt 2（重试1）→ Attempt 3（重试2）→ Attempt 4（重试3）`；Attempt 4 同根因仍失败则执行链熔断并退回 Researcher。第二阶段 Researcher 必须基于证据给出实质不同方案，Main 增量更新 Delivery DAG，新方案可重置对应链路重试；Researcher 最多 3 次修订。第 3 次修订后仍失败，或连续 3 次无可执行方案，进入 `WAITING_USER`，报告子任务/阶段、3 次局部重试、3 次研究修订、根因证据、选项与待决定事项。根因签名仅在机制、位置或解决路径实质变化时改变；PASS 结束当前计数但保留历史。
+**局部重试、失败分类与两级熔断：** 计数键为 `Task_ID + Subtask_ID + Stage + Root_Cause_Signature`。Executor/Debugger/Integration/Regression 失败仅暂停受影响链路，无依赖链继续，依赖失败节点者保持 `BLOCKED_BY_DEPENDENCY`。第一阶段严格为 `Attempt 1（初始）→ Attempt 2（重试1）→ Attempt 3（重试2）→ Attempt 4（重试3）`；Attempt 4 同根因仍失败则执行链熔断并退回 Researcher。第二阶段 Researcher 必须基于证据给出实质不同方案，Main 增量更新 Frozen Delivery Manifest（仅未完成节点），新方案可重置对应链路重试；Researcher 最多 3 次修订。第 3 次修订后仍失败，或连续 3 次无可执行方案，进入 `WAITING_USER`，报告子任务/阶段、3 次局部重试、3 次研究修订、根因证据、`failure_class`、选项与待决定事项。根因签名仅在机制、位置或解决路径实质变化时改变；PASS 结束当前计数但保留历史。
+
+**Failure Taxonomy（失败分类与动作映射）**：每个失败回执必须标注 `failure_class`。合法枚举及建议动作：
+
+| `failure_class` | 判定证据 | 建议动作 |
+|---|---|---|
+| `PROVIDER_RUNTIME` | 模型/Provider 报错，发生在任何写盘之前 | rematch 模型/Agent，保留冻结范围 |
+| `CONTEXT_OR_TIMEOUT` | 上下文耗尽或超时 | 缩 scope / 升级上下文 / 拆分节点 |
+| `WORKDIR_ROUTING` | task_folder/工作目录路由错误 | 修正路由，重新绑定 |
+| `TOOL_OR_SESSION` | 工具/会话失败、Session 可见性问题 | 修正 Session/工具权限，重新派发 |
+| `BUDGET_EXCEEDED` | 超出预算/Token/调用上限 | 降级模型 / 缩 scope / `WAITING_USER` |
+| `RECEIPT_PROTOCOL` | 回执 schema/Digest/字段违规 | 拒绝回执，要求按 schema 重发 |
+| `SCOPE_VIOLATION` | 越权修改、超出授权范围 | 回滚越权改动，重发受限授权 |
+| `IMPLEMENTATION_DEFECT` | 确定性实现缺陷（编译/语法/产物损坏） | 返回 Executor 定向修复，不 rematch |
+
+成功回执 `failure_class = NONE`。Main 据此路由，而不是把所有失败统一当作模型问题 rematch。
 
 ### 5. 恢复与重建 (Recovery & Reconciliation)
 
@@ -302,7 +352,7 @@ MAM 写入或回读失败会阻止清空/重置状态；Main 先修复，无法�
 
 ### 8. 配置后运行时验收 (Post-Configuration Runtime Acceptance)
 
-配置后必须运行等价于 `main → res_1 → judge → main` 的最小真实链路：Main 创建占位化测试 Task/Assignment，真实调用独立 Session 的 Worker；Worker 只读总线并返回完整回执与 `State_Patch`；Main 校验身份/Digest/范围后写入；Judge 独立读取证据并返回裁决；Main 写入结论。必须同时证明：唯一 Task ID、非 Main Session/Run、Assignment 绑定、Worker 无状态写权限、Main 接受并物理写入、Judge 证据和归档路径。还应覆盖三个 Researcher 乱序完成、单份研究提前解锁、并行隔离、Integration 独占、局部失败不阻塞、重复/冲突/迟到事件、恢复与 MAM 回读门禁。
+配置后必须运行等价于 `main → res_1 → judge → main` 的最小真实链路：Main 创建占位化测试 Task/Assignment，真实调用独立 Session 的 Worker；Worker 只读总线并返回完整回执与 `State_Patch`；Main 校验身份/Digest/范围后写入；Judge 独立读取证据并返回裁决；Main 写入结论。必须同时证明：唯一 Task ID、非 Main Session/Run、Assignment 绑定、Worker 无状态写权限、Main 接受并物理写入、Judge 证据和归档路径。还应覆盖三个 Researcher 乱序完成、all-RES accepted 屏障、并行隔离、Integration 独占、局部失败不阻塞、重复/冲突/迟到事件、恢复与 MAM 回读门禁。
 
 任一证据缺失时标记 `RUNTIME_NOT_READY` 或 `FAIL`，不得宣称 Matrix 已启用；修正 Agent 注册/allowlist、Session 可见性、工作区、权限、Prompt 或配置后重新验收。验收结果必须能回读到配置 schema、allowlist、模型画像、Assignment 绑定、runtime proof 与失败原因；若 targeted probe 成功但 runtime acceptance 失败，必须降级为“局部可用”而非“全面可用”。
 
@@ -690,7 +740,7 @@ for assignment in ready_assignments:
 
 ### 5. 提示词 (Prompt) 策略
 
-* **Main**：包含 MAM 读取、硬覆盖与完整评分、Researcher 数量、两层 DAG、渐进 `DAG_Update`、Assignment、统一回执/Digest/`State_Patch` 验证、串行状态写入、去重冲突、隔离集成、两级重试、Judge/MAM/归档门禁。
+* **Main**：包含 MAM 读取、硬覆盖与完整评分、Researcher 数量、两层 DAG、all-RES barrier 与 Frozen Delivery Manifest、`DAG_Update`、Assignment、统一回执/Digest/`State_Patch` 验证、串行状态写入、去重冲突、隔离集成、两级重试、Failure Taxonomy、Judge/MAM/归档门禁。
 * **Worker**：只读 `state.md`，核对 Task/Subtask/Assignment/依赖/范围；不得物理写状态；仅返回完整 `WORKER_COMPLETED` JSON、证据和目标章节的 `State_Patch`。
 * **Claude Code / Codex**：仅当用户明确指定本轮或具体子任务时，通过用户本地 CLI 调用；不使用 ACP，不创建特殊 OpenClaw Agent ID。用户未指定时默认 `openclaw_native`。Main 先检查 PATH、启动、认证、工作目录/写入/命令权限与非交互支持，状态为 `AVAILABLE / NOT_INSTALLED / NOT_AUTHENTICATED / NOT_CONFIGURED / UNSUPPORTED_MODE / START_FAILED`。不可用时告知原因、不安装、不保存凭证、不伪装调用，默认回退原生 Executor 并记录；若用户禁止回退则暂停。CLI 仍遵循同一隔离、验收、回执与两级熔断规则，Evidence 记录版本、退出码、测试和 diff 摘要，不记录凭证。
 
@@ -746,66 +796,83 @@ MAM 不得包含完整聊天/状态副本、全量 DAG、调度与重试流水�
 
 ---
 
-## 六、 V5.6 架构升级：Coordinator/Integration 运行时调度模型 (V5.6 Upgrade: Coordinator/Integration Runtime Orchestration)
+## 六、 V5.6 架构升级：Frozen Delivery Manifest 与 Delivery 运行时模型 (V5.6 Upgrade: Frozen Delivery Manifest & Delivery Runtime Model)
 
-> **版本标记**：本章为 V5.6 → V5.6 增量升级规范。所有 V5.6 条款（一至五章）继续有效；本章仅在其上新增或明确 Coordinator/Integration 运行时调度层的职责、边界与协议。
+> **版本标记**：本章为 V5.6 → V5.6 增量升级规范。所有 V5.6 条款（一至五章）继续有效；本章仅在其上新增/明确 Frozen Delivery Manifest、all-RES barrier、以及 Delivery 运行时“非嵌套机械 Main runner / 嵌套 Coordinator”两种互斥模型的职责、边界与协议。
 
 ---
 
 ### 6.1 升级动因与核心目标 (Motivation & Goals)
 
-V5.6 中 Main 既是唯一状态写入者，又需逐节点跟进 Delivery 阶段的波次派发、重试仲裁与产物汇总，导致 Main 上下文消耗过高，且调度细节与状态主权职责耦合。
+V5.6 中 Main 既是唯一状态写入者，又逐节点跟进 Delivery 阶段的调度，且旧式 Progressive Unlock 允许部分 RES 提前解锁 Delivery，导致 Main 上下文消耗过高、计划易漂移、调度细节与状态主权职责耦合。
 
 V5.6 目标：
-- **Main 保留状态主权**，但将 Delivery 阶段的运行时编排权有界授权给 Coordinator/Integration 角色。
-- 引入 **Delegated_Runtime_Authority**（有界、可撤销的运行时编排授权），使 Coordinator 可在授权范围内独立驱动波次、处理局部重试、汇总阶段产物，无需每步回报 Main。
-- 引入 **Stage Package / Final Coordinator Package**、**Coordinator Ledger Artifact** 与 **Judge Direct Verdict Channel**，使 Main 只需在关键节点（授权、包接受、归档）介入，而非参与每一节点调度。
-- 保留 EXE 证据边界、MAM 读写门禁、两级熔断与 Judge 独立裁决等全部 V5.6 护栏。
+- **Main 保留状态主权**，并且在正常路径上**只记录、监控、机械派发（非嵌套）**，不逐节点重新设计 Delivery 计划。
+- 引入 **all-RES accepted 屏障** 与 **Frozen Delivery Manifest**：Main 在全部 RES accepted 后一次性编译并冻结 Delivery 计划（EXE 授权、DBG 映射、waves、Integration predicate、Judge gate），正常路径按 manifest 自动推进。
+- **诚实区分两种 Delivery 运行时模型**：默认 `non-nested mechanical Main runner`；仅当 Main 授权且运行时适配能力验证通过时，才可选 `nested Coordinator` 模式（有界委托波次派发、局部重试、产物汇总）。
+- 引入 **Failure Taxonomy**（八类 `failure_class` 与证据/动作映射），使 Main 按失败类别路由而非统一 rematch。
+- 保留 EXE 证据边界（施工 + 最多 2 项 bounded completion smoke）、MAM 读写门禁、两级熔断与 Judge 独立裁决等全部 V5.6 护栏。
 
 ---
 
-### 6.2 Main 状态主权边界（V5.6 精化）(Main State Sovereignty)
+### 6.2 Main 状态主权与 Delivery 运行时角色（V5.6 精化）(Main State Sovereignty & Delivery Runtime Role)
 
 V5.6 中 Main 的专属职责精化为以下最小必要集，不得再扩展：
 
 | 职责 | 说明 |
 |---|---|
 | **`<state-file>` 初始化** | 任务开始时写入 Signals、Research DAG 骨架与契约 |
-| **授权边界设定** | 为每个 Assignment 绑定 Agent ID、Scope、Acceptance；发布 `Delegated_Runtime_Authority` |
-| **Research 回执验收与串行写入** | 接受 RES Worker 回执，串行写入 Blackboard，触发 DAG_Update |
-| **Coordinator Package 接受** | 在 Delivery 阶段结束时接受 Final Coordinator Package，串行写入状态 |
-| **Judge 裁决写入** | 接受 Judge Direct Verdict，写入 `[4] Evaluation` |
+| **授权边界设定** | 为每个 Assignment 绑定 Agent ID、Scope、Acceptance |
+| **Research 回执验收与串行写入** | 接受 RES Worker 回执，串行写入 Blackboard |
+| **Frozen Delivery Manifest 编译与冻结** | 全部 RES accepted 后一次性编译并冻结 Delivery 计划 |
+| **记录 / 监控 / 机械派发** | 正常路径按 manifest 自动推进，Main 仅记录、监控、机械派发真实非 Main Agent（非嵌套） |
+| **Judge 裁决写入** | 接受 Judge verdict，写入 `[4] Evaluation` |
 | **MAM 更新与归档** | 按 V5.6 第 7 步门禁，Judge PASS 后更新 MAM、归档、重置 |
-| **熔断升级决策** | 当 Coordinator 上报熔断事件时，Main 决定退回 Researcher 还是 WAITING_USER |
+| **异常与熔断处理** | 按 `failure_class` 路由，决定 rematch / 重试 / 退回 Researcher / `WAITING_USER` |
 
-**Main 在 Delivery 阶段不再逐节点派发 EXE/DBG；此职责委托给 Coordinator。** Main 只在收到 Final Coordinator Package 时做一次完整验收写入。
+**Main 在 Delivery 正常路径上不逐节点重新设计计划**；计划已在 Frozen Delivery Manifest 中冻结，Main 仅按 manifest 机械推进。Main 不得因存在 Coordinator 或委派而放弃状态主权。
 
-**Main 不得因 Coordinator 存在而放弃状态主权**：Coordinator 没有 `<state-file>` 写权限，所有状态变更仍须经 Main 串行提交。
+**Delivery 运行时模型（诚实区分）**：Main 必须在 Frozen Delivery Manifest 中显式声明 `Delivery_Runtime_Model`：
+- **`non-nested`（默认优先）**：Main 自行记录、监控、机械派发，不派发 Coordinator。这是常态。
+- **`nested`（可选）**：仅当 Main 授权且 Coordinator 的 Assignment 绑定、Session 可见性与运行时适配能力均已通过同等验收时启用（见 6.3）。
 
 ---
 
-### 6.3 Delegated_Runtime_Authority（有界运行时编排授权）
+### 6.3 nested Coordinator 模式及其 Delegated_Runtime_Authority（可选）(Optional Nested Coordinator & Delegated Runtime Authority)
 
-`Delegated_Runtime_Authority` 是 Main 在 Research PASS 且 Delivery Plan 通过验收后，向 Coordinator/Integration 发布的有界、可撤销授权记录，内容至少包含：
+**本节仅在 `Delivery_Runtime_Model = nested` 时适用；默认 non-nested 模式下不适用。**
+
+`Delegated_Runtime_Authority` 是 Main 在 Research 全部 accepted 且 Frozen Delivery Manifest 冻结后，向 Coordinator/Integration 发布的有界、可撤销授权记录，内容至少包含：
+
+**nested 四重运行时门禁**：仅当以下四项都已真实验证时，才允许启用 nested Coordinator；任一项未验证或不可见，都必须回退到 `non-nested mechanical Main runner`：
+1. 读回 `agents.defaults.subagents.maxSpawnDepth`，确认其值 `>= 2`
+2. 读回 depth-1 Coordinator Agent 配置的 effective tool policy，确认 `sessions_spawn` 与 `sessions_yield` 实际出现在该 Agent 的工具列表中
+3. 读回 Coordinator Agent 的 `subagents.allowAgents` 列表，确认目标 EXE / DBG Agent ID 逐一存在于该列表中
+4. 执行真实 depth-1 → depth-2 验收：Coordinator 真实 spawn 一个 depth-2 Worker，Worker 返回合规 `WORKER_COMPLETED` 回执，Coordinator 成功接收该完成事件——三步缺一不可
+
+以上任一项的读回结果不可见、值不满足或运行验收未完成，均视为门禁未通过，必须回退 `non-nested`。
+
+**Announce 最佳努力原则**：Worker 完成事件的 announce 是 best-effort 传递机制，不保证有序或零丢失。恢复依赖 ledger 与 state reconciliation（从 `state.md` 与 Coordinator Ledger 重建节点状态），而非依赖 announce 的可靠性。
 
 ```markdown
 ## Delegated_Runtime_Authority
 - **Task_ID**: `<task-id>`
+- **Delivery_Runtime_Model**: `nested`
 - **Granted_To**: `<coordinator-agent-id>`
 - **Granted_At**: `<timestamp>`
 - **Scope**: `Delivery DAG 运行时编排；EXE/DBG 节点波次派发；局部重试（上限 Attempt 3）；产物汇总与 Stage Package 生成`
-- **Forbidden**: `写入 <state-file>；修改 Research DAG；扩展授权范围；替代 Judge 裁决；替代 Main 的 Package 接受；超出已授权文件范围`
+- **Forbidden**: `写入 <state-file>；修改 Research DAG 或 Frozen Delivery Manifest；扩展授权范围；替代 Judge 裁决；替代 Main 的 Package 接受；超出已授权文件范围`
 - **Revocation_Condition**: `熔断触发（Attempt 4 同根因失败）；Coordinator 越权行为；Main 显式撤销`
 - **Expires_On**: `Final Coordinator Package 被 Main 接受，或任务终止`
 ```
 
-`Delegated_Runtime_Authority` 记录在 `state.md` 的 `[1] 调度计划` 中，并在 Coordinator Ledger Artifact 中引用。Coordinator 不得自行修改或扩展该授权。
+`Delegated_Runtime_Authority` 记录在 `state.md` 的 `[1] 调度计划` 中，并在 Coordinator Ledger Artifact 中引用。Coordinator 不得自行修改或扩展该授权，也不得修改 `Delivery_Runtime_Model`。**nested 委托不转移 `<state-file>` 写入权、授权边界扩展权、Package 接受权或最终 Judge 裁决权。若上述四重门禁任一未验证，则必须回退为 `non-nested mechanical Main runner`，不得声明 nested 已启用。**
 
 ---
 
-### 6.4 Coordinator/Integration 运行时调度职责
+### 6.4 Coordinator/Integration 运行时调度职责（仅 nested 模式）(Coordinator/Integration Runtime Duties — nested only)
 
-Coordinator（可复用 Integration 角色实例担任）在 `Delegated_Runtime_Authority` 有效期内负责：
+**本节仅当 `Delivery_Runtime_Model = nested` 时适用。** Coordinator（可复用 Integration 角色实例担任）在 `Delegated_Runtime_Authority` 有效期内负责：
 
 1. **波次派发（Wave Dispatch）**：按 Delivery DAG 拓扑，将 READY EXE 节点同波次派发给对应 Executor Agent；依赖未满足的节点保持 `BLOCKED_BY_DEPENDENCY`。
 2. **局部重试仲裁（Local Retry Arbitration）**：在授权范围内对 FAIL 节点执行最多 Attempt 1→3 的重试；Attempt 4 同根因失败时停止，生成熔断事件并上报 Main，不得自行扩展重试次数。
@@ -823,7 +890,9 @@ Coordinator（可复用 Integration 角色实例担任）在 `Delegated_Runtime_
 
 ---
 
-### 6.5 Stage Package 与 Final Coordinator Package 规范
+### 6.5 Stage Package 与 Final Coordinator Package 规范（仅 nested 模式）(Stage/Final Package Spec — nested only)
+
+**本节仅当 `Delivery_Runtime_Model = nested` 时适用。**
 
 **Stage Package**（每波次结束时生成，保存在 `<task_folder>/artifacts/COORDINATOR/stage-<n>.md`）：
 
@@ -860,7 +929,9 @@ Main 在接受 Final Coordinator Package 时，按 V5.6 第 4 步的回执验证
 
 ---
 
-### 6.6 Coordinator Ledger Artifact
+### 6.6 Coordinator Ledger Artifact（仅 nested 模式）(Coordinator Ledger — nested only)
+
+**本节仅当 `Delivery_Runtime_Model = nested` 时适用。**
 
 Coordinator Ledger 是 Delivery 阶段的不可变调度台账，保存在 `<task_folder>/artifacts/COORDINATOR/ledger.md`，记录：
 
@@ -875,6 +946,8 @@ Ledger 只允许追加，不得覆盖历史记录。Judge 和 Main 在验收时�
 ---
 
 ### 6.7 Judge Direct Verdict Channel
+
+**non-nested 与 nested 两种模式下，Judge 独立于 Delivery 运行时编排者**（nested 模式下独立于 Coordinator；non-nested 模式下直接独立于 Main 的机械派发）。Judge 裁决直接送达 Main，不得被拦截、过滤或预判。
 
 在 V5.6 中，Judge 在完成独立核验后，通过 **Judge Direct Verdict Channel** 直接向 Main 提交裁决回执，格式与 V5.6 `WORKER_COMPLETED` 回执兼容，但新增以下字段：
 
@@ -907,27 +980,30 @@ Main 接受 Judge Direct Verdict 后，按 V5.6 第 6 步门禁写入 `[4] Evalu
 
 ---
 
-### 6.8 Main Minimal State Writes（V5.6 最小写入集）
+### 6.8 Main 写入集（两种运行时模型的差异）(Main Write Sets Across Both Runtime Models)
 
-在引入 Coordinator 后，Main 的 `state.md` 写入操作精简为以下必要集：
+Main 的 `state.md` 写入操作在两种 `Delivery_Runtime_Model` 下保持精简且明确区分：
 
 | 写入时机 | 写入内容 |
 |---|---|
 | 任务初始化 | `[0] Signals`、`[1]` Research DAG 骨架、`[2]` 契约 |
-| RES Worker 回执验收后 | `[2]` Research Blackboard 对应章节；`[1]` 节点状态更新；DAG_Update |
-| Delivery Plan 通过后 | `[1]` Delivery DAG 骨架；`Delegated_Runtime_Authority` 记录 |
-| Final Coordinator Package 接受后 | `[2]` EXE-ARCH/EXE-PROMPT/EXE-MAM 节点状态；产物索引摘要 |
-| Judge Direct Verdict 接受后 | `[4] Evaluation`；`[1] JUDGE` 节点状态 |
+| RES Worker 回执验收后 | `[2]` Research Blackboard 对应章节；`[1]` 节点状态更新 |
+| 全部 RES accepted 后 | `[1]` Frozen Delivery Manifest（含 `Delivery_Runtime_Model`）冻结 |
+| 每个 Delivery 节点回执验收后 | `[2]` 对应节点状态；产物索引摘要（non-nested 由 Main 直接；nested 由 Main 接受 Final Coordinator Package 后写入） |
+| Judge verdict 接受后 | `[4] Evaluation`；`[1] JUDGE` 节点状态 |
 | MAM 更新 + 归档后 | `[5] Archive`；`[0] Status = COMPLETED`；重置 |
 | 熔断上报后 | `[1]` 熔断节点状态；`[2]` 熔断事件摘要；触发 Researcher 或 WAITING_USER |
 
-Main 不得在 Delivery 阶段写入每个 EXE/DBG 节点的逐步调度记录；此类细节由 Coordinator Ledger 承载。
+- **non-nested 模式**：Main 逐节点机械派发并串行写入每个 Delivery 回执的 `State_Patch`；不生成 Coordinator Ledger。
+- **nested 模式**：Main 只接受 Final Coordinator Package 后一次性写入 Delivery 节点状态；逐条派发/重试细节由 Coordinator Ledger 承载（见 6.5/6.6）。
+
+Main 不得在 Delivery 阶段重新设计计划——计划已在 Frozen Delivery Manifest 中冻结。
 
 ---
 
-### 6.9 V5.6 护栏的继承与保留
+### 6.9 V5.6 护栏的继承与保留（两种模式通用）(Inherited Safeguards — both modes)
 
-以下 V5.6 机制在 V5.6 中**完整保留，不受 Coordinator 委托影响**：
+以下 V5.6 机制在 V5.6 中**完整保留**。若 `Delivery_Runtime_Model = nested`，则其中涉及 Coordinator 的约束适用于 Coordinator；若 non-nested，则相应职责由 Main 直接承担，但 EXE 边界、MAM 门禁、Judge 独立、并行隔离等护栏不变：
 
 - **`<task_folder>` 定义与选择原则**（五章第 1 节）：Coordinator 不得修改 Task_Folder。
 - **EXE 证据边界**：EXE 节点的执行证据只能作为 execution evidence 写入回执；Coordinator 汇总时不得将其升格为 acceptance 或 QA gate。
@@ -935,6 +1011,6 @@ Main 不得在 Delivery 阶段写入每个 EXE/DBG 节点的逐步调度记录�
 - **两级熔断**：Coordinator 执行第一级（执行链重试 Attempt 1→3）；Attempt 4 同根因失败后上报 Main，由 Main 决定是否触发第二级（退回 Researcher）。Coordinator 不得自行启动第二级熔断。
 - **Judge 独立裁决**：Coordinator 不得替代 Judge，不得在 Final Coordinator Package 中声称已完成裁决。
 - **Worker 只读 `state.md`**：Coordinator 同样只读 `state.md`，所有状态变更通过回执与 State_Patch 提交 Main。
-- **DAG_Update 幂等性**：Coordinator 如需建议 DAG 变更，须在 Stage Package 或 Final Package 中以 `proposed_dag_updates` 字段提交 Main 决策，Main 串行应用后方生效。
+- **dag_update 幂等性**：Coordinator 如需建议 DAG 变更，须在 Stage Package 或 Final Package 中以 `dag_update` 字段提交 Main 决策，Main 串行应用后方生效；不得使用 `proposed_dag_updates` 或其他名称。
 - **并行 Executor 隔离**：并行 EXE 节点仍使用独立产物目录，Coordinator 不得打破隔离边界。
 - **配置后运行时验收**（五章第 8 节）：Coordinator 角色的引入不豁免运行时验收要求；Coordinator 本身的 Assignment 绑定、Session 可见性与授权范围须通过同等验收。

@@ -23,9 +23,9 @@
 1. **Main 单写状态中心**：`state.md` 是任务的唯一主状态总线。仅 Main 可物理写入、更新、重置或归档；所有 Worker（Researcher、Executor、Debugger、Judge）均只读总线，完成后向 Main 返回 `WORKER_COMPLETED` 回执及建议的 `State_Patch`。Main 验证后串行提交，Worker 可并行计算。
 2. **严格沙盒隔离**：每个 Assignment 绑定独立 Session/Run、明确文件范围和验收标准。并行 Executor 使用独立工作树、分支或产物目录，不能直接争用同一工作树。
 3. **摘要与证据驱动**：状态总线只存状态、摘要、证据索引和 Digest；大产物与日志放在任务文件夹，敏感信息不得进入回执或状态。
-4. **渐进式两层 DAG**：FULL 模式先建立 Research DAG，再随已验证研究结果通过 `DAG_Update` 增量建立 Delivery DAG；部分研究完成即可安全解锁无争议节点。
+4. **两层 DAG 与一次性 Frozen Delivery Manifest**：FULL 模式先建立 Research DAG，待**全部 RES 节点 accepted 后**，由 Main 一次性编译并冻结 Frozen Delivery Manifest（EXE 授权、DBG 映射、并行 wave、Integration predicate、Judge gate）；禁止旧式 Progressive Unlock（部分 RES 提前解锁 Delivery）。
 5. **动态模型发现与按 Assignment 分配**：从部署时实际可用模型动态发现并建立能力画像，按每个 Assignment 的需求向量匹配，高能力/高价模型只用于高杠杆节点，轻量模型优先覆盖研究、格式校验与低风险执行，从而节省 Token 与成本。
-6. **两级重试与熔断**：失败先进行最多 3 次执行链重试，再退回 Researcher 进行最多 3 次实质修订；不影响无依赖链路。
+6. **两级重试与熔断 + 失败分类**：失败先进行最多 3 次执行链重试，再退回 Researcher 进行最多 3 次实质修订；不影响无依赖链路。每个失败回执必须标注 `failure_class`（`PROVIDER_RUNTIME` / `CONTEXT_OR_TIMEOUT` / `WORKDIR_ROUTING` / `TOOL_OR_SESSION` / `BUDGET_EXCEEDED` / `RECEIPT_PROTOCOL` / `SCOPE_VIOLATION` / `IMPLEMENTATION_DEFECT`），Main 据此路由而非统一 rematch。
 7. **生命周期自动化**：从 `New_Task_Flag` 检测新任务，到 Judge `PASS` 后自动归档与重置，系统自主管理完整生命周期，仅在破坏性/不可逆/外部/隐私敏感操作时才需用户确认。
 8. **运行时可验证调度**：静态配置不等于已启用。配置后必须真实调用非 Main 子 Agent，以 Assignment、Session/Run、回执和 Main 写入证据证明调度有效。
 
@@ -37,9 +37,9 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **调度中心 (Main)** | `main` | 分流评分、两层 DAG、Assignment、回执验证、串行状态写入、归档 | 唯一可写 `state.md` | 状态、调度与验收记录 |
 | **研究池 (Researcher)** | `res_1~3` | 需求/边界、方案/接口、风险/验收研究 | 只读 | 研究结果、`State_Patch` |
-| **执行池 (Executor)** | `exe_1~3` | 隔离实现、工具执行、测试与产物生成 | 只读状态；仅改授权产物 | 产物、证据、`State_Patch` |
+| **执行池 (Executor)** | `exe_1~3` | 隔离实现、工具执行、产物生成 + 最多 2 项 bounded completion smoke | 只读状态；仅改授权产物 | 产物、证据、`State_Patch` |
 | **调试池 (Debugger)** | `dbg_1~3` | 逻辑、边界、性能、安全与回归检查 | 只读 | 质检回执、`State_Patch` |
-| **集成角色 (Integration)** | 动态节点 | 独占集成产物、冲突仲裁、合并与回归 | 只读状态；独占集成范围 | 集成产物与回执 |
+| **集成角色 (Integration)** | 由 Executor 承担的动态节点 | 独占集成产物、冲突仲裁、合并与回归 | 只读状态；独占集成范围 | 集成产物与回执 |
 | **仲裁员 (Judge)** | `judge` | 独立完成门控与最终裁决 | 只读 | `PASS/REJECTED` 回执 |
 
 各职能池并发上限：Researcher 最多 3；Executor 最多 3；Debugger 最多 3；同一集成产物仅 1 个有效 Integration 节点；Judge 默认 1 个实例。实际并发为 READY 节点数、可用 Agent 数、池上限三者最小值。
@@ -124,8 +124,8 @@ Main 在接收任务后，先应用硬覆盖，再按多维加法评分确定模
 | 模式 | 分数 | 适用场景 |
 |---|---|---|
 | `MAIN_ONLY` | 0–2 | 纯对话、只读查询、微小可逆操作；Main 直接处理，不派发子 Agent |
-| `MINIMAL` | 3–5 | 轻量 Matrix 路径：Main 跳过 Research DAG，直接建立 Delivery DAG 并派发真实非 Main 角色（EXE-* 等）；链路为 Main 分流/模型分配 → Delivery DAG → EXE-* → DBG-*（按风险）→ Integration（按需）→ Judge（按风险）|
-| `FULL` | ≥6 | 完整两层 DAG：Research DAG → Delivery DAG → EXE-* → DBG-* → Integration → Judge |
+| `MINIMAL` | 3–5 | 轻量 Matrix 路径：Main 跳过 Research DAG，直接建立 Frozen Delivery Manifest 并派发真实非 Main 角色（EXE-* 等）；链路为 Main 分流/模型分配 → Frozen Delivery Manifest → EXE-* → DBG-*（按风险）→ Integration（按需）→ Judge（按风险）|
+| `FULL` | ≥6 | 完整两层结构：Research DAG → （全部 RES accepted）→ 一次性 Frozen Delivery Manifest → EXE-* → DBG-* → Integration → Judge |
 
 硬覆盖（优先于分数）：用户明确要求 Matrix/独立 QA → `FULL`；需要安全确认 → `WAITING_USER`；纯对话/只读 → `MAIN_ONLY`。
 
@@ -133,19 +133,20 @@ Main 在接收任务后，先应用硬覆盖，再按多维加法评分确定模
 
 ### 两层 DAG
 
-FULL 模式采用 Research DAG → Delivery DAG 两层结构：
+FULL 模式采用 Research DAG → 一次性 Frozen Delivery Manifest 两层结构：
 
 ```
 Research DAG:   RES-1 || RES-2 || RES-3
                          ↓ Main 验证每份回执，串行写入
-Delivery DAG:   EXE-* → DBG-* → INTEGRATION（按需）→ REGRESSION（按需）→ JUDGE
+【all-RES accepted 屏障】→ Main 一次性编译并冻结 Frozen Delivery Manifest
+Delivery:       按 manifest 自动推进 EXE-* → DBG-* → INTEGRATION（按需）→ JUDGE
 ```
 
-Main 每收到一个有效研究回执即通过 `DAG_Update` 增量解锁 Delivery 节点，无需等待同批全部完成。**解锁不等于执行**：Delivery 节点从 `READY` 进入 `RUNNING` 必须有真实非 Main Agent 派发证据，包括 Agent ID、Session Key 与 Run ID；Main 自己完成的代码或文档修改不得补记为 EXE 产物，也不得解锁依赖 EXE PASS 的 DBG/Judge 节点。
+Main 每收到一个有效研究回执即串行写入 Research DAG；但 **FULL 模式的 Delivery 编译由 all-RES accepted 屏障统一触发**——只有在全部 RES 节点 `accepted` 之后，Main 才一次性编译并冻结 Frozen Delivery Manifest，禁止在部分 RES 未回时提前解锁 Delivery。**解锁不等于执行**：Delivery 节点从 `READY` 进入 `RUNNING` 必须有真实非 Main Agent 派发证据，包括 Agent ID、Session Key 与 Run ID；Main 自己完成的代码或文档修改不得补记为 EXE 产物，也不得解锁依赖 EXE PASS 的 DBG/Judge 节点。
 
 ### Assignment 与 WORKER_COMPLETED 回执
 
-Main 为每个子任务创建唯一 Assignment（`Task_ID/Subtask_ID/Attempt`）。Worker 完成后返回标准 `WORKER_COMPLETED` JSON 回执，包含：`task_id`、`subtask_id`、`assignment_id`、`attempt`、`role`、`agent_id`、`session_key`、`run_id`、`status`、`target_section`、`result_summary`、`artifacts`、`evidence`、`errors`、`next`、`State_Patch`（Main 应写入目标章节的完整替换 Markdown）、`result_digest`（Main 必须重算验证，不信任 Worker 值）。
+Main 为每个子任务创建唯一 Assignment（`Task_ID/Subtask_ID/Attempt`）。Worker 完成后返回标准 `WORKER_COMPLETED` JSON 回执，必填字段包含：`task_id`、`subtask_id`、`assignment_id`、`attempt`、`role`、`agent_id`、`executor_type`、`session_key`、`run_id`、`status`、`target_section`、`result_summary`、`artifacts`、`evidence`、`role_result`（角色语义完成状态，如 `IMPLEMENTED` / `JUDGE_PASS` / `JUDGE_REJECTED` 等）、`failure_class`（成功时为 `NONE`，失败时为具体枚举）、`errors`、`next`、`dag_update`（无变更时为 `null`）、`State_Patch`（Main 应写入目标章节的完整替换 Markdown）、`result_digest`（Main 必须重算验证，不信任 Worker 值）。Result Digest 覆盖 Assignment ID、Status、Result Summary、Artifacts、Evidence、Errors、Next；`State_Patch`、`role_result`、`failure_class`、`dag_update` 单独校验，不并入 Digest。
 
 Worker 不直接写 `state.md`；Main 校验回执后串行提交 `State_Patch`。
 
@@ -159,9 +160,11 @@ Main 从 OpenClaw 当前配置与 allowlist、用户显式提供的模型清单�
 
 分配时按每个 Assignment 的需求向量（角色、上下文、工具、预算、隐私等）先硬过滤、再打分。高能力/高价模型只分配给高杠杆或高难节点，轻量模型优先用于研究、格式校验和低风险执行，有效节省 Token 与成本。发现来源分层：`configured_allowed` > `targeted_probe` > `catalog_listed`；仅"看得见"不等于"能执行"，runtime 验收必须由真实子 Agent 运行结果证明。
 
-### 两级重试与熔断
+### 两级重试、失败分类与熔断
 
-计数键为 `Task_ID + Subtask_ID + Stage + Root_Cause_Signature`。第一阶段：最多 3 次执行链重试（Attempt 1→4）；第三次重试仍失败则执行链熔断，退回 Researcher。第二阶段：Researcher 最多 3 次实质修订；第 3 次修订后仍失败进入 `WAITING_USER`。无依赖链路不受影响。
+计数键为 `Task_ID + Subtask_ID + Stage + Root_Cause_Signature`。第一阶段：最多 3 次执行链重试（Attempt 1→4）；第四次重试仍失败则执行链熔断，退回 Researcher。第二阶段：Researcher 最多 3 次实质修订；第 3 次修订后仍失败进入 `WAITING_USER`。无依赖链路不受影响。
+
+每个失败回执必须标注 `failure_class`（`PROVIDER_RUNTIME` / `CONTEXT_OR_TIMEOUT` / `WORKDIR_ROUTING` / `TOOL_OR_SESSION` / `BUDGET_EXCEEDED` / `RECEIPT_PROTOCOL` / `SCOPE_VIOLATION` / `IMPLEMENTATION_DEFECT`），Main 据此路由（rematch / 缩 scope / 修正路由 / 定向修复 / 拒绝回执 / WAITING_USER）而非统一当作模型问题 rematch。
 
 ### Judge 与完成门控
 

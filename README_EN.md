@@ -23,9 +23,9 @@ The core of the system is the `state.md` file, which acts as a "Shared Blackboar
 1. **Main-Only State Authority**: `state.md` is the sole master state bus. Only Main may physically write, update, reset, or archive it. All Workers (Researcher, Executor, Debugger, Judge) are read-only; upon completion they return a `WORKER_COMPLETED` receipt and a proposed `State_Patch` to Main. Main validates and commits serially; Workers may compute in parallel.
 2. **Strict Sandbox Isolation**: Each Assignment is bound to an independent Session/Run with a defined file scope and acceptance criteria. Parallel Executors use separate work trees, branches, or artifact directories and must not contend over the same work tree.
 3. **Summary & Evidence Driven**: The state bus stores only status, summaries, evidence indexes, and Digests. Large artifacts and logs go in the task folder; sensitive data must not enter receipts or state.
-4. **Progressive Two-Layer DAG**: FULL mode first builds a Research DAG, then incrementally builds the Delivery DAG via `DAG_Update` as validated research results arrive. Uncontested nodes can be safely unlocked before the full research batch completes.
+4. **Two-Layer DAG & One-Shot Frozen Delivery Manifest**: FULL mode first builds a Research DAG, and only after **all RES nodes are accepted** does Main compile and freeze the Frozen Delivery Manifest (EXE authorization, DBG mapping, parallel waves, Integration predicate, Judge gate) in one shot. The old Progressive Unlock (partial-RES early Delivery unlock) is forbidden.
 5. **Dynamic Model Discovery & Per-Assignment Allocation**: Available models are discovered dynamically at deployment time and profiled for capability, cost, runtime, and compliance. Each Assignment gets a dedicated demand vector match — high-capability/high-cost models are reserved for high-leverage nodes; lightweight models cover research, format checks, and low-risk execution, saving tokens and cost.
-6. **Two-Level Retry & Circuit Breaking**: Failures first trigger up to 3 execution-chain retries, then escalate to Researcher for up to 3 substantive revisions. Independent chains are unaffected.
+6. **Two-Level Retry, Circuit Breaking & Failure Taxonomy**: Failures first trigger up to 3 execution-chain retries, then escalate to Researcher for up to 3 substantive revisions. Independent chains are unaffected. Every failure receipt must carry a `failure_class` (`PROVIDER_RUNTIME` / `CONTEXT_OR_TIMEOUT` / `WORKDIR_ROUTING` / `TOOL_OR_SESSION` / `BUDGET_EXCEEDED` / `RECEIPT_PROTOCOL` / `SCOPE_VIOLATION` / `IMPLEMENTATION_DEFECT`), so Main routes by failure category instead of uniformly rematching models.
 7. **Lifecycle Automation**: From `New_Task_Flag` detection through Judge `PASS`, automatic archiving, and reset, the system manages the full lifecycle autonomously. User confirmation is only required for destructive/irreversible/external/privacy-sensitive actions.
 8. **Runtime-Verifiable Dispatch**: Static configuration does not equal an operational system. After configuration, Main must actually invoke a non-Main sub-Agent and prove dispatch with Assignment, Session/Run, receipt, and write-back evidence.
 
@@ -37,9 +37,9 @@ The core of the system is the `state.md` file, which acts as a "Shared Blackboar
 | :--- | :--- | :--- | :--- | :--- |
 | **Controller (Main)** | `main` | Triage, scoring, two-layer DAG, Assignment, receipt validation, serial state writes, archiving | Sole writer of `state.md` | State, dispatch & acceptance records |
 | **Research Pool** | `res_1~3` | Requirements/boundaries, design/interfaces, risk/acceptance research | Read-only | Research results, `State_Patch` |
-| **Execution Pool** | `exe_1~3` | Isolated implementation, tool execution, testing, artifact generation | Read-only state; authorized artifacts only | Artifacts, evidence, `State_Patch` |
+| **Execution Pool** | `exe_1~3` | Isolated implementation, tool execution, artifact generation + at most 2 bounded completion smokes | Read-only state; authorized artifacts only | Artifacts, evidence, `State_Patch` |
 | **Debug Pool** | `dbg_1~3` | Logic, boundary, performance, security, and regression checks | Read-only | QA receipts, `State_Patch` |
-| **Integration** | Dynamic node | Exclusive artifact merge, conflict arbitration, regression | Read-only state; exclusive integration scope | Integrated artifacts & receipt |
+| **Integration** | Executor-carried dynamic node | Exclusive artifact merge, conflict arbitration, regression | Read-only state; exclusive integration scope | Integrated artifacts & receipt |
 | **Arbitrator (Judge)** | `judge` | Independent completion gate and final verdict | Read-only | `PASS/REJECTED` receipt |
 
 Pool concurrency limits: Researcher max 3; Executor max 3; Debugger max 3; only 1 effective Integration node per artifact; Judge defaults to 1 instance. Actual concurrency is the minimum of READY nodes, available Agents, and pool limits.
@@ -124,8 +124,8 @@ After receiving a task, Main applies hard overrides first, then additive scoring
 | Mode | Score | Use Case |
 |---|---|---|
 | `MAIN_ONLY` | 0–2 | Pure conversation, read-only lookup, tiny reversible operations; Main handles directly, no sub-Agent dispatched |
-| `MINIMAL` | 3–5 | Lightweight Matrix path: Main skips Research DAG, directly creates a Delivery DAG and dispatches real non-Main roles (EXE-* etc.). Chain: Main triage/model allocation → Delivery DAG → EXE-* → DBG-* (risk-gated) → Integration (if needed) → Judge (risk-gated). Main must not produce expert artifacts in its own session. |
-| `FULL` | ≥6 | Full two-layer DAG: Research DAG → Delivery DAG → EXE-* → DBG-* → Integration → Judge |
+| `MINIMAL` | 3–5 | Lightweight Matrix path: Main skips Research DAG, directly creates a Frozen Delivery Manifest and dispatches real non-Main roles (EXE-* etc.). Chain: Main triage/model allocation → Frozen Delivery Manifest → EXE-* → DBG-* (risk-gated) → Integration (if needed) → Judge (risk-gated). Main must not produce expert artifacts in its own session. |
+| `FULL` | ≥6 | Full two-layer structure: Research DAG → (all RES accepted) → one-shot Frozen Delivery Manifest → EXE-* → DBG-* → Integration → Judge |
 
 Hard overrides (take precedence over score): user explicitly requests Matrix/independent QA → `FULL`; safety confirmation required → `WAITING_USER`; pure conversation/read-only → `MAIN_ONLY`.
 
@@ -133,19 +133,20 @@ Scoring dimensions (additive): safety & failure impact `+3`; multi-file or cross
 
 ### Two-Layer DAG
 
-FULL mode uses a Research DAG → Delivery DAG two-layer structure:
+FULL mode uses a Research DAG → one-shot Frozen Delivery Manifest structure:
 
 ```
 Research DAG:   RES-1 || RES-2 || RES-3
                          ↓ Main validates each receipt, commits serially
-Delivery DAG:   EXE-* → DBG-* → INTEGRATION (if needed) → REGRESSION (if needed) → JUDGE
+[all-RES accepted barrier] → Main compiles & freezes the Frozen Delivery Manifest once
+Delivery:       advances per manifest: EXE-* → DBG-* → INTEGRATION (if needed) → JUDGE
 ```
 
-Main incrementally unlocks Delivery nodes via `DAG_Update` as each valid research receipt arrives, without waiting for the full research batch to complete. **Unlocking is not execution**: a Delivery node only enters `RUNNING` after a real non-Main Agent has been dispatched and a real `Agent ID` / `Session Key` / `Run ID` exists. Main must never relabel Main-only edits as EXE work, and must not unlock DBG/Judge nodes that depend on an EXE PASS it did not actually obtain.
+Main serially commits each valid research receipt, but **FULL-mode Delivery compilation is gated by the all-RES accepted barrier** — only after all RES nodes are `accepted` does Main compile and freeze the Frozen Delivery Manifest once, forbidding partial-RES early Delivery unlock. **Unlocking is not execution**: a Delivery node only enters `RUNNING` after a real non-Main Agent dispatch with a real `Agent ID` / `Session Key` / `Run ID`. Main must never relabel Main-only edits as EXE work, and must not unlock DBG/Judge nodes that depend on an EXE PASS it did not actually obtain.
 
 ### Assignment & WORKER_COMPLETED Receipt
 
-Main creates a unique Assignment (`Task_ID/Subtask_ID/Attempt`) for each subtask. Workers return a standard `WORKER_COMPLETED` JSON receipt containing: `task_id`, `subtask_id`, `assignment_id`, `attempt`, `role`, `agent_id`, `session_key`, `run_id`, `status`, `target_section`, `result_summary`, `artifacts`, `evidence`, `errors`, `next`, `State_Patch` (complete replacement Markdown for the target section that Main should write), and `result_digest` (Main must recompute and verify; the Worker's value is not trusted).
+Main creates a unique Assignment (`Task_ID/Subtask_ID/Attempt`) for each subtask. Workers return a standard `WORKER_COMPLETED` JSON receipt. Mandatory fields: `task_id`, `subtask_id`, `assignment_id`, `attempt`, `role`, `agent_id`, `executor_type`, `session_key`, `run_id`, `status`, `target_section`, `result_summary`, `artifacts`, `evidence`, `role_result` (role-semantic completion state, e.g. `IMPLEMENTED` / `JUDGE_PASS` / `JUDGE_REJECTED`), `failure_class` (`NONE` on success; specific enum on failure), `errors`, `next`, `dag_update` (`null` when no change), `State_Patch` (complete replacement Markdown for the target section that Main should write), and `result_digest` (Main must recompute and verify; the Worker's value is not trusted). Result Digest covers Assignment ID, Status, Result Summary, Artifacts, Evidence, Errors, Next; `State_Patch`, `role_result`, `failure_class`, and `dag_update` are validated separately and excluded from the Digest.
 
 Workers do not write `state.md` directly. Main validates the receipt and serially commits the `State_Patch`.
 
@@ -159,9 +160,11 @@ Main dynamically discovers available models from the OpenClaw configuration and 
 
 Allocation follows a per-Assignment demand vector (role, context, tooling, budget, privacy, etc.) — hard-filter first, then score. High-capability/high-cost models are reserved for high-leverage or high-difficulty nodes; lightweight models prioritize research, format validation, and low-risk execution, saving tokens and cost. Evidence tiers: `configured_allowed` > `targeted_probe` > `catalog_listed`. Being "visible" does not mean "executable" — runtime acceptance must be proven by a real sub-Agent run.
 
-### Two-Level Retry & Circuit Breaking
+### Two-Level Retry, Failure Taxonomy & Circuit Breaking
 
 The counter key is `Task_ID + Subtask_ID + Stage + Root_Cause_Signature`. Level 1: up to 3 execution-chain retries (Attempt 1→4); if the 4th attempt still fails with the same root cause, the chain trips (`CIRCUIT_OPEN`) and the task is returned to Researcher. Level 2: Researcher provides up to 3 substantively different plans; after the 3rd revision still fails, the system enters `WAITING_USER`. Independent chains are never blocked.
+
+Every failure receipt must carry a `failure_class` (`PROVIDER_RUNTIME` / `CONTEXT_OR_TIMEOUT` / `WORKDIR_ROUTING` / `TOOL_OR_SESSION` / `BUDGET_EXCEEDED` / `RECEIPT_PROTOCOL` / `SCOPE_VIOLATION` / `IMPLEMENTATION_DEFECT`), so Main routes accordingly (rematch / reduce-scope / fix routing / targeted fix / reject receipt / WAITING_USER) instead of treating every failure as a model problem.
 
 ### Judge & Completion Gate
 
