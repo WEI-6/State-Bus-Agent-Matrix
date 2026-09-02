@@ -55,7 +55,7 @@ Worker 必须原子写入 `<worker-workspace>/status.json`，再返回以下精�
 {"schema_version":"2.0","event":"WORKER_DONE","task_id":"<task-id>","subtask_id":"<subtask-id>","assignment_id":"<assignment-id>","status":"PASS|FAIL|BLOCKED|CANCELLED","status_file":"<worker-workspace>/status.json","updated_at":"<timestamp>"}
 ```
 
-`status.json` 至少包含 `schema_version`、`task_id`、`subtask_id`、`assignment_id`、`role`、`agent_id`、`status`、`summary`、`artifacts`、`checks`、`issues`、`next`、`updated_at`、`revision`。Worker 只能写自己的状态文件，不得写 `state.md`。使用临时文件、flush、fsync 和 `os.replace` 原子提交。Main 收到通知后读取并核对身份、Assignment、状态新鲜度、授权范围、产物和检查证据；通知本身不代表结果已接受。历史由 Main 写入 `state.md`/归档，Worker 不提交 `State_Patch` 或 Digest。
+`status.json` 至少包含 `schema_version`、`task_id`、`subtask_id`、`assignment_id`、`role`、`agent_id`、`status`、`summary`、`artifacts`、`checks`、`issues`、`next`、`updated_at`、`revision`。Worker 只能写自己的状态文件，不得写 `state.md`。使用临时文件、flush、fsync 和 `os.replace` 原子提交。Main 收到通知后默认相信 Worker 的状态声明并推进任务；仅在高风险、用户要求或出现异常时检查产物和证据。历史由 Main 写入 `state.md`/归档，Worker 不提交 `State_Patch` 或 Digest。
 
 ## 7. 严禁事项
 

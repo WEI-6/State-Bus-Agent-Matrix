@@ -21,8 +21,8 @@
    **Main 职责边界**：Main 的专属职责是 `state.md` 初始化与更新、DAG 构建与调度、Assignment 绑定、回执验收与串行状态写入、归档与最终说明。Main 不得在自身 Session 内代替 Researcher 产出研究结论、代替 Executor 生成实现产物、代替 Debugger 做独立质检，或代替 Judge 做最终裁决。
 2. **职责解耦与隔离 (Decoupling & Isolation)**
    每个 Assignment 绑定独立 Session/Run、明确文件范围和验收标准。并行 Executor 使用独立工作树、分支、补丁或产物目录，不能直接争用同一工作树。
-3. **摘要与证据驱动 (Summary & Evidence Driven)**
-   状态总线只存状态、摘要、status.json/证据索引和 Main 生成的 Digest；大产物与日志放在任务文件夹，敏感信息不得进入回执或状态。
+3. **摘要与按需证据索引 (Summary & On-Demand Evidence Index)**
+   状态总线只保留任务状态、节点摘要和必要的产物索引；Worker 的详细状态写入自身 `status.json`，大型产物和日志放在任务文件夹。普通任务默认相信 Worker 的完成回执，不要求逐项验证；仅在用户要求、任务风险较高或出现异常时使用额外证据。
 4. **两层 DAG 与一次性 Frozen Delivery Manifest (Two-Layer DAG & One-Shot Frozen Delivery Manifest)**
    FULL 模式先建立 Research DAG，并在 **全部 RES 节点 `accepted` 之后** 由 Main 一次性编译并冻结 Frozen Delivery Manifest（EXE 授权、DBG 映射、并行 wave、Integration predicate、Judge gate）。禁止旧式 Progressive Unlock：不得在部分 RES 未回时提前解锁或编译 Delivery。
 5. **动态模型适配 (Dynamic Model Allocation)**
@@ -241,7 +241,7 @@ Worker 不直接提交 DAG 更新；若需建议 DAG 变更，将建议写入自
 
 ### 4. 链式执行与自愈循环 (Execution & Self-Healing Loop)
 
-所有 Worker 开始前只读同一 `state.md`，核对 Task/Subtask/Assignment、依赖和授权范围；不得直接写、重置或归档状态。完成后先原子写入自身 `<worker-workspace>/status.json`，再返回精简 `WORKER_DONE` 通知；`status.json` 是 Main 获取详细状态、产物索引与检查摘要的来源。通知不是完成验收，Main 必须读取并验证状态文件、授权范围、真实产物和证据后更新 `state.md`。
+所有 Worker 开始前只读同一 `state.md`，核对任务和授权范围；不得直接写、重置或归档状态。完成后先原子写入自身 `<worker-workspace>/status.json`，再返回精简 `WORKER_DONE` 通知。Main 默认依据通知和状态摘要推进任务；只有在用户要求、任务高风险或出现异常时，才读取额外产物和证据。
 
 ```json
 {
@@ -277,7 +277,7 @@ Worker 的详细状态文件使用以下最小结构：
 }
 ```
 
-`WORKER_DONE` 只负责通知 Main 去读取 `status_file`，不代表 Main 已接受结果。Worker 必须使用临时文件、flush、fsync、`os.replace` 原子更新 `status.json`；Main 读取失败标记 `STATUS_FILE_INVALID`。Main 核对 `Task_ID`、`Subtask_ID`、`Assignment_ID`、角色、Agent、状态新鲜度、授权范围、产物存在性和检查证据后，才可串行更新 `state.md`。`status.json` 是单槽位当前快照，不累积 Attempt 文件；历史状态由 Main 的 `state.md`/归档保存。Main 仍可在归档中生成 Digest，但不要求 Worker 在通知中生成 `State_Patch` 或 `result_digest`。`status` 仅允许 `READY / RUNNING / PASS / FAIL / BLOCKED / CANCELLED`；`executor_type` 等运行元数据由 Main 绑定记录。
+`WORKER_DONE` 用于通知 Main 当前节点已完成或需要处理。Main 默认信任 Worker 的状态声明并更新 `state.md`；只有在用户要求、任务高风险、下游出现矛盾或状态明显异常时，才进行额外检查。Worker 必须原子更新 `status.json`；Main 读取失败时按异常处理。
 
 **`role_result` ↔ `status` 确定性映射：**
 

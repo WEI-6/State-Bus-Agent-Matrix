@@ -22,7 +22,7 @@
 
 1. **Main 单写状态中心**：`state.md` 是任务的唯一主状态总线。仅 Main 可物理写入、更新、重置或归档；所有 Worker（Researcher、Executor、Debugger、Judge）均只读总线，完成后原子写入自身 `status.json`，向 Main 返回精简 `WORKER_DONE` 通知；Main 读取并验证状态快照、产物和证据后串行更新，Worker 可并行计算。
 2. **严格沙盒隔离**：每个 Assignment 绑定独立 Session/Run、明确文件范围和验收标准。并行 Executor 使用独立工作树、分支或产物目录，不能直接争用同一工作树。
-3. **摘要与证据驱动**：状态总线只存状态、摘要、证据索引和 Digest；大产物与日志放在任务文件夹，敏感信息不得进入回执或状态。
+3. **摘要与按需证据索引**：状态总线只保留任务状态、节点摘要和必要的产物索引；Worker 的详细状态写入自身 `status.json`，大型产物和日志放在任务文件夹。普通任务默认相信 Worker 的完成回执，仅在用户要求、任务高风险或出现异常时使用额外证据。
 4. **两层 DAG 与一次性 Frozen Delivery Manifest**：FULL 模式先建立 Research DAG，待**全部 RES 节点 accepted 后**，由 Main 一次性编译并冻结 Frozen Delivery Manifest（EXE 授权、DBG 映射、并行 wave、Integration predicate、Judge gate）；禁止旧式 Progressive Unlock（部分 RES 提前解锁 Delivery）。
 5. **动态模型发现与按 Assignment 分配**：从部署时实际可用模型动态发现并建立能力画像，按每个 Assignment 的需求向量匹配，高能力/高价模型只用于高杠杆节点，轻量模型优先覆盖研究、格式校验与低风险执行，从而节省 Token 与成本。
 6. **两级重试与熔断 + 失败分类**：失败先进行最多 3 次执行链重试，再退回 Researcher 进行最多 3 次实质修订；不影响无依赖链路。每个失败回执必须标注 `failure_class`（`PROVIDER_RUNTIME` / `CONTEXT_OR_TIMEOUT` / `WORKDIR_ROUTING` / `TOOL_OR_SESSION` / `BUDGET_EXCEEDED` / `RECEIPT_PROTOCOL` / `SCOPE_VIOLATION` / `IMPLEMENTATION_DEFECT`），Main 据此路由而非统一 rematch。
@@ -152,7 +152,7 @@ Main 为每个子任务创建唯一 Assignment（`Task_ID/Subtask_ID/Attempt`）
 {"schema_version":"2.0","event":"WORKER_DONE","task_id":"<task-id>","subtask_id":"<subtask-id>","assignment_id":"<assignment-id>","status":"PASS|FAIL|BLOCKED|CANCELLED","status_file":"<worker-workspace>/status.json","updated_at":"<timestamp>"}
 ```
 
-`status.json` 保存详细摘要、产物索引、检查结果和问题；Main 收到通知后读取状态文件并验证 Task/Assignment、文件新鲜度、授权范围、真实产物和证据，再串行更新 `state.md`。通知不等于验收，Worker 不写 `state.md`，也不再生成长 `State_Patch` 或 `result_digest`。状态文件必须使用临时文件、flush、fsync、`os.replace` 原子写入。
+`status.json` 保存详细摘要、产物索引、检查结果和问题；Main 收到通知后默认相信 Worker 的状态声明并更新 `state.md`；仅在高风险或异常时追加检查。Worker 不写 `state.md`，也不再生成长 `State_Patch` 或 `result_digest`。状态文件必须使用临时文件、flush、fsync、`os.replace` 原子写入。
 
 ### 并行隔离与集成
 
