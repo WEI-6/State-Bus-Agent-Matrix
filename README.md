@@ -20,7 +20,7 @@
 
 ## 🧠 核心设计理念（V5.6 协议）
 
-1. **Main 单写状态中心**：`state.md` 是任务的唯一主状态总线。仅 Main 可物理写入、更新、重置或归档；所有 Worker（Researcher、Executor、Debugger、Judge）均只读总线，完成后向 Main 返回 `WORKER_COMPLETED` 回执及建议的 `State_Patch`。Main 验证后串行提交，Worker 可并行计算。
+1. **Main 单写状态中心**：`state.md` 是任务的唯一主状态总线。仅 Main 可物理写入、更新、重置或归档；所有 Worker（Researcher、Executor、Debugger、Judge）均只读总线，完成后原子写入自身 `status.json`，向 Main 返回精简 `WORKER_DONE` 通知；Main 读取并验证状态快照、产物和证据后串行更新，Worker 可并行计算。
 2. **严格沙盒隔离**：每个 Assignment 绑定独立 Session/Run、明确文件范围和验收标准。并行 Executor 使用独立工作树、分支或产物目录，不能直接争用同一工作树。
 3. **摘要与证据驱动**：状态总线只存状态、摘要、证据索引和 Digest；大产物与日志放在任务文件夹，敏感信息不得进入回执或状态。
 4. **两层 DAG 与一次性 Frozen Delivery Manifest**：FULL 模式先建立 Research DAG，待**全部 RES 节点 accepted 后**，由 Main 一次性编译并冻结 Frozen Delivery Manifest（EXE 授权、DBG 映射、并行 wave、Integration predicate、Judge gate）；禁止旧式 Progressive Unlock（部分 RES 提前解锁 Delivery）。
@@ -36,9 +36,9 @@
 | 角色组 | ID | 职责 | 状态权限 | 关键产出 |
 | :--- | :--- | :--- | :--- | :--- |
 | **调度中心 (Main)** | `main` | 分流评分、两层 DAG、Assignment、回执验证、串行状态写入、归档 | 唯一可写 `state.md` | 状态、调度与验收记录 |
-| **研究池 (Researcher)** | `res_1~3` | 需求/边界、方案/接口、风险/验收研究 | 只读 | 研究结果、`State_Patch` |
-| **执行池 (Executor)** | `exe_1~3` | 隔离实现、工具执行、产物生成 + 最多 2 项 bounded completion smoke | 只读状态；仅改授权产物 | 产物、证据、`State_Patch` |
-| **调试池 (Debugger)** | `dbg_1~3` | 逻辑、边界、性能、安全与回归检查 | 只读 | 质检回执、`State_Patch` |
+| **研究池 (Researcher)** | `res_1~3` | 需求/边界、方案/接口、风险/验收研究 | 只读 | `status.json` 与研究产物 |
+| **执行池 (Executor)** | `exe_1~3` | 隔离实现、工具执行、产物生成；不执行 verify | 只读状态；仅改授权产物 | 产物与 `status.json` |
+| **调试池 (Debugger)** | `dbg_1~3` | 逻辑、边界、性能、安全与回归检查 | 只读 | 质检产物与 `status.json` |
 | **集成角色 (Integration)** | 由 Executor 承担的动态节点 | 独占集成产物、冲突仲裁、合并与回归 | 只读状态；独占集成范围 | 集成产物与回执 |
 | **仲裁员 (Judge)** | `judge` | 独立完成门控与最终裁决 | 只读 | `PASS/REJECTED` 回执 |
 
@@ -84,8 +84,8 @@ cd OpenClaw-Multi-Agent-Matrix
 1. 在 `state.md` 中创建唯一 `Task_ID`，写入明确的 `[Dispatch Plan]`。
 2. 按计划真实调用至少一个非 Main 子 Agent（不得由 Main 模拟角色输出）。
 3. 确认该角色运行在独立 Session 中，记录实际的 Agent ID、Session ID 或 Run ID。
-4. 子 Agent 只读 `state.md`，完成后仅向其授权章节返回 `WORKER_COMPLETED` 回执与 `State_Patch`，不直接写入总线。
-5. Main 校验回执、重算 `result_digest`，验证通过后串行写入 `State_Patch`。
+4. 子 Agent 只读 `state.md`，完成后仅更新自身 `status.json`，再返回精简 `WORKER_DONE` 通知，不直接写入总线。
+5. Main 读取 status.json 并按信任优先原则记录/推进；仅风险触发时交给 DBG/Judge 验证。
 6. Judge 独立读取证据并返回 `PASS / FAIL` 裁决；任一证据缺失均视为运行时调度未启用。
 
 验收至少应同时满足：
@@ -144,11 +144,15 @@ Delivery:       按 manifest 自动推进 EXE-* → DBG-* → INTEGRATION（按�
 
 Main 每收到一个有效研究回执即串行写入 Research DAG；但 **FULL 模式的 Delivery 编译由 all-RES accepted 屏障统一触发**——只有在全部 RES 节点 `accepted` 之后，Main 才一次性编译并冻结 Frozen Delivery Manifest，禁止在部分 RES 未回时提前解锁 Delivery。**解锁不等于执行**：Delivery 节点从 `READY` 进入 `RUNNING` 必须有真实非 Main Agent 派发证据，包括 Agent ID、Session Key 与 Run ID；Main 自己完成的代码或文档修改不得补记为 EXE 产物，也不得解锁依赖 EXE PASS 的 DBG/Judge 节点。
 
-### Assignment 与 WORKER_COMPLETED 回执
+### Assignment 与 WORKER_DONE 通知
 
-Main 为每个子任务创建唯一 Assignment（`Task_ID/Subtask_ID/Attempt`）。Worker 完成后返回标准 `WORKER_COMPLETED` JSON 回执，必填字段包含：`task_id`、`subtask_id`、`assignment_id`、`attempt`、`role`、`agent_id`、`executor_type`、`session_key`、`run_id`、`status`、`target_section`、`result_summary`、`artifacts`、`evidence`、`role_result`（角色语义完成状态，如 `IMPLEMENTED` / `JUDGE_PASS` / `JUDGE_REJECTED` 等）、`failure_class`（成功时为 `NONE`，失败时为具体枚举）、`errors`、`next`、`dag_update`（无变更时为 `null`）、`State_Patch`（Main 应写入目标章节的完整替换 Markdown）、`result_digest`（Main 必须重算验证，不信任 Worker 值）。Result Digest 覆盖 Assignment ID、Status、Result Summary、Artifacts、Evidence、Errors、Next；`State_Patch`、`role_result`、`failure_class`、`dag_update` 单独校验，不并入 Digest。
+Main 为每个子任务创建唯一 Assignment（`Task_ID/Subtask_ID/Attempt`）。Worker 状态变化时，先原子写入自身 `status.json`，再返回精简通知：
 
-Worker 不直接写 `state.md`；Main 校验回执后串行提交 `State_Patch`。
+```json
+{"schema_version":"2.0","event":"WORKER_DONE","task_id":"<task-id>","subtask_id":"<subtask-id>","assignment_id":"<assignment-id>","status":"PASS|FAIL|BLOCKED|CANCELLED","status_file":"<worker-workspace>/status.json","updated_at":"<timestamp>"}
+```
+
+`status.json` 保存详细摘要、产物索引、检查结果和问题；Main 收到通知后读取状态文件并验证 Task/Assignment、文件新鲜度、授权范围、真实产物和证据，再串行更新 `state.md`。通知不等于验收，Worker 不写 `state.md`，也不再生成长 `State_Patch` 或 `result_digest`。状态文件必须使用临时文件、flush、fsync、`os.replace` 原子写入。
 
 ### 并行隔离与集成
 

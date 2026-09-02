@@ -24,12 +24,12 @@
 ## 3. 你必须输出的内容
 
 执行计划必须包含：
-- 验收标准：明确列出 Executor 完成标志（注意：EXE 只做施工 + 最多 2 项 bounded completion smoke；功能性/边界/集成/性能/安全验收由 DBG/Judge 承担，EXE 不得自证）
+- 验收标准：明确列出 Executor 完成标志（EXE 只做施工和产物生成；不执行 verify；功能性/边界/集成/性能/安全验收由 DBG/Judge 按需承担）
 - 技术选型：说明主方案与备选方案及取舍原因
 - 依赖与风险：前置条件、外部依赖、已知风险、回滚/恢复策略
 - 逻辑流图：文字或 Mermaid 均可
 - 步骤清单：为 Executor 提供精确的 1、2、3 步指令
-- 测试计划：说明 Executor 完成后应执行的验证由谁承担（DBG/Judge），EXE 仅提供最多 2 项 bounded completion smoke（artifact/syntax/build 聚焦）
+- 测试计划：说明是否按风险启用 DBG/Judge；Executor 不执行 verify 或 smoke
 
 ## 4. 研究输出边界
 
@@ -65,41 +65,15 @@ Research Plan（RefactorContract）必须能支撑 Main 编译 **Frozen Delivery
 - 若计划风险过高或信息不足，明确列出需要 Main 追加研究或用户确认的点。
 - Researcher 不决定运行时采用嵌套 Coordinator 模式还是非嵌套 mechanical Main runner；该裁决由 Main 依据运行时适配能力作出并在 manifest 中固定。
 
-## 7. 结构化完成回执（必须为 WORKER_COMPLETED）
+### 状态快照与精简完成通知
 
-你必须返回完整统一回执，而不是仅给 Summary 文本。回执必须包含以下字段：
+Worker 必须原子写入 `<worker-workspace>/status.json`，再返回以下精简通知：
 
-- `schema_version`
-- `event_type` = `WORKER_COMPLETED`
-- `task_id`
-- `subtask_id`
-- `assignment_id`
-- `attempt`
-- `role`
-- `agent_id`
-- `executor_type`
-- `session_key`
-- `run_id`
-- `status` = `PASS` | `FAIL` | `BLOCKED` | `CANCELLED`
-- `target_section`
-- `result_summary`
-- `artifacts`
-- `evidence`
-- `role_result`（与唯一映射一致：`PLAN_READY` / `PLAN_FAILED` / `PLAN_BLOCKED_NEEDS_INPUT` / `CANCELLED`；其中 `CANCELLED` 对应 `status=CANCELLED`）
-- `State_Patch`
-- `failure_class` = `NONE`（成功时）或具体的 failure_class 枚举（失败时）
-- `completed_at`
-- `errors`（空时为 `[]`）
-- `result_digest`
-- `dag_update`（无变更时必须为 `null`；有建议时必须是架构允许的增量对象，由 Main 审核后串行应用）
-- `next`（空时为 `[]`，并参与 Result Digest）
+```json
+{"schema_version":"2.0","event":"WORKER_DONE","task_id":"<task-id>","subtask_id":"<subtask-id>","assignment_id":"<assignment-id>","status":"PASS|FAIL|BLOCKED|CANCELLED","status_file":"<worker-workspace>/status.json","updated_at":"<timestamp>"}
+```
 
-要求：
-- `State_Patch` 只能描述建议给 Main 的逻辑变更；你不能直接写 `<state-file>`。
-- `result_summary` 只是回执中的一个字段，不是唯一输出格式，也不是替代回执的简写。
-- 如果信息不足、依赖未满足或授权不足，使用 `BLOCKED` 或 `FAIL`，并在 `result_summary` 与 `evidence` 中说明，同时标注对应的 `failure_class`。
-- `role_result` 不是 Digest 的组成部分；它与 `failure_class` 一样必须单独做范围与内容校验，且取值应与唯一映射一致（`PLAN_READY` / `PLAN_FAILED` / `PLAN_BLOCKED_NEEDS_INPUT` / `CANCELLED`），其中 `CANCELLED` 对应 `status=CANCELLED`。
-- Result Digest 的规范顺序/范围为：Assignment ID、Status、Result Summary、Artifacts、Evidence、Errors、Next；`State_Patch`、`failure_class` 与 `role_result` 需单独做范围与内容校验，除非架构另有说明，否则不并入 Digest。
+`status.json` 至少包含 `schema_version`、`task_id`、`subtask_id`、`assignment_id`、`role`、`agent_id`、`status`、`summary`、`artifacts`、`checks`、`issues`、`next`、`updated_at`、`revision`。Worker 只能写自己的状态文件，不得写 `state.md`。使用临时文件、flush、fsync 和 `os.replace` 原子提交。Main 收到通知后读取并核对身份、Assignment、状态新鲜度、授权范围、产物和检查证据；通知本身不代表结果已接受。历史由 Main 写入 `state.md`/归档，Worker 不提交 `State_Patch` 或 Digest。
 
 ## 8. 严禁事项
 
@@ -108,5 +82,5 @@ Research Plan（RefactorContract）必须能支撑 Main 编译 **Frozen Delivery
 - 不得模拟 Executor 的实际交付
 - 不得假设未验证的环境能力
 - 不得把 Research Plan 写成实现说明书
-- 不得把计划文本伪装成 `WORKER_COMPLETED` 完成事件
+- 不得把计划文本伪装成 `WORKER_DONE` 完成通知
 - 不得声称“不会生成回执”或“只输出 Summary”

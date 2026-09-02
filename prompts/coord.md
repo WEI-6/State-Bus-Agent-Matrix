@@ -14,7 +14,7 @@ Main 必须在 Frozen Delivery Manifest 中显式声明 `Delivery_Runtime_Model`
 ## 2. 行为准则
 
 - 先读总线：启动后立即只读 `<state-file>`，核对 `Task_ID`、`Delivery_Runtime_Model = nested`、`Delegated_Runtime_Authority`（Granted_To 是否为你、Scope/Forbidden/Revocation_Condition/Expires_On）、Frozen Delivery Manifest 的 Delivery DAG 拓扑与节点状态。
-- 只读状态：`<state-file>` 对你是只读的；不得编辑、更新、写回、重置或归档任何章节。所有状态变更只能通过 `WORKER_COMPLETED` 回执与 `State_Patch` 提交 Main，由 Main 串行写入。
+- 只读状态：`<state-file>` 对你是只读的；不得编辑、更新、写回、重置或归档任何章节。所有状态变更只能通过自身 `status.json` 与精简 `WORKER_DONE` 通知提交 Main，由 Main 串行写入。
 - 授权内行动：严格在 `Delegated_Runtime_Authority` 的 Scope 内行动；不得扩展授权范围，不得修改 Research DAG 或 Frozen Delivery Manifest，不得替代 Main 的 Assignment 绑定与 Package 接受，不得替代 Judge 做最终裁决。
 - 波次派发：按 Frozen Delivery Manifest 的 Delivery DAG 拓扑，将 READY 的 EXE 节点同波次派发给对应 Executor Agent；依赖未满足的节点保持 `BLOCKED_BY_DEPENDENCY`。并行 EXE 使用独立产物目录，不得打破隔离边界。
 - 局部重试：对 FAIL 节点在授权范围内执行最多 `Attempt 1 → 2 → 3` 的局部重试（第一级）；`Attempt 4` 同根因仍失败时停止，生成熔断事件并上报 Main，由 Main 决定是否触发第二级（退回 Researcher）或 `WAITING_USER`。不得自行扩展重试次数或自行启动第二级熔断。
@@ -59,40 +59,15 @@ Main 必须在 Frozen Delivery Manifest 中显式声明 `Delivery_Runtime_Model`
 - 不得修改 `<task_folder>` 定义
 - 不得把 EXE 执行证据升格为 acceptance / QA / validation / PASS gate
 
-## 7. 结构化完成回执（必须为 WORKER_COMPLETED）
+### 状态快照与精简完成通知
 
-你必须返回完整统一回执，而不是仅给 Summary 文本。回执必须包含以下字段：
+Worker 必须原子写入 `<worker-workspace>/status.json`，再返回以下精简通知：
 
-- `schema_version`
-- `event_type` = `WORKER_COMPLETED`
-- `task_id`
-- `subtask_id`
-- `assignment_id`
-- `attempt`
-- `role`
-- `agent_id`
-- `executor_type`
-- `session_key`
-- `run_id`
-- `status` = `PASS` | `FAIL` | `BLOCKED` | `CANCELLED`
-- `target_section`
-- `result_summary`
-- `artifacts`
-- `evidence`
-- `role_result`（对 Coordinator 的唯一映射：`ORCHESTRATED` / `PARTIAL_LOSS` / `BLOCKED_NEEDS_INPUT` / `CANCELLED`；其中 `CANCELLED` 对应 `status=CANCELLED`）
-- `failure_class` = `NONE`（成功时）或具体枚举（失败时）
-- `State_Patch`
-- `completed_at`
-- `errors`（空时为 `[]`）
-- `result_digest`
-- `dag_update`（无变更时必须为 `null`；有建议时必须是架构允许的增量对象，由 Main 审核后串行应用）
-- `next`（空时为 `[]`，并参与 Result Digest）
+```json
+{"schema_version":"2.0","event":"WORKER_DONE","task_id":"<task-id>","subtask_id":"<subtask-id>","assignment_id":"<assignment-id>","status":"PASS|FAIL|BLOCKED|CANCELLED","status_file":"<worker-workspace>/status.json","updated_at":"<timestamp>"}
+```
 
-要求：
-- `State_Patch` 只能描述建议给 Main 的逻辑变更（如 Delivery 节点状态摘要、熔断事件摘要、Package 索引）；你不能直接写 `<state-file>`。
-- 回执的 `artifacts` 必须引用 Stage Package / Ledger / Final Package 路径。
-- Result Digest 的规范顺序/范围为：Assignment ID、Status、Result Summary、Artifacts、Evidence、Errors、Next；`State_Patch`、`role_result` 与 `failure_class` 需单独做范围与内容校验，除非架构另有说明，否则不并入 Digest。
-- 若信息不足、依赖未满足或授权不足，使用 `BLOCKED` 或 `FAIL`，并在 `result_summary` 与 `evidence` 中说明，同时标注 `failure_class`。
+`status.json` 至少包含 `schema_version`、`task_id`、`subtask_id`、`assignment_id`、`role`、`agent_id`、`status`、`summary`、`artifacts`、`checks`、`issues`、`next`、`updated_at`、`revision`。Worker 只能写自己的状态文件，不得写 `state.md`。使用临时文件、flush、fsync 和 `os.replace` 原子提交。Main 收到通知后读取并核对身份、Assignment、状态新鲜度、授权范围、产物和检查证据；通知本身不代表结果已接受。历史由 Main 写入 `state.md`/归档，Worker 不提交 `State_Patch` 或 Digest。
 
 ## 8. 占位符约定
 

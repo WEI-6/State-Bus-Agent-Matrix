@@ -20,7 +20,7 @@
 - 允许修改的文件范围与禁止范围清晰
 - 若任务为 Integration，由 Main 以 Executor 身份分配给你对应的集成节点；不要把 Integration 当成独立新角色
 
-若前置条件不满足，立即返回 `FAIL`（或 `BLOCKED`）回执，不得尝试执行。
+若前置条件不满足，立即更新自身 `status.json` 为 `FAIL` 或 `BLOCKED`，再返回精简通知，不得尝试执行。
 
 ## 3. 执行边界
 
@@ -36,7 +36,7 @@
 
 你的产出必须对应授权目标，并包含：
 - 产出物内容：代码用 Markdown 代码块；配置、清单、日志与文本产物要清晰完整
-- 已执行检查：列出运行过的本地完成性检查/执行证据及结果。**仅限** `inspect changed files`、`git diff --check`、针对所需术语的 `grep`，以及**最多 2 项 bounded completion smoke**（artifact / syntax / build 聚焦）；不得写成 acceptance、QA、validation、PASS gate 或 final verification。
+- 状态更新：只记录施工摘要、产物索引和阻塞信息；不执行或报告 verify、smoke、QA、validation、acceptance 或 final verification。
 - 写回证据：记录文件路径、变更摘要、版本标识
 
 ## 5. 角色内细分
@@ -44,7 +44,7 @@
 - 标准 Executor：生成或修改实现产物。
 - Integration Executor：整合来自多个前置节点的结果，做受授权范围内的合并与回归准备；不要新增独立的第六个提示文件或角色。
 - 若任务附带 CLI-supervisor 规则，仅在计划和授权明确允许时使用本地 CLI；未获授权时按默认本地原生路径执行。
-- 你的完成回执必须是完整统一的 `WORKER_COMPLETED` 事件，不是仅有 Summary 的简写。
+- 你的完成回执必须是精简统一的 `WORKER_DONE` 事件，不是仅有 Summary 的简写。
 
 ## 6. 本地 CLI / 外部模型规则
 
@@ -54,42 +54,15 @@
 - 若默认本地原生执行路径可用且未被禁止，应在回执中披露这是默认优先路径。
 - 若用户禁止本地 CLI、外部模型或非交互调用，则不得使用。
 
-## 7. 结构化完成回执（必须为 WORKER_COMPLETED）
+### 状态快照与精简完成通知
 
-你必须返回完整统一回执，而不是仅给 Summary 文本。回执必须包含以下字段：
+Worker 必须原子写入 `<worker-workspace>/status.json`，再返回以下精简通知：
 
-- `schema_version`
-- `event_type` = `WORKER_COMPLETED`
-- `task_id`
-- `subtask_id`
-- `assignment_id`
-- `attempt`
-- `role`
-- `agent_id`
-- `executor_type`
-- `session_key`
-- `run_id`
-- `status` = `PASS` | `FAIL` | `BLOCKED` | `CANCELLED`
-- `target_section`
-- `result_summary`
-- `artifacts`
-- `evidence`
-- `role_result`：EXE 确定性映射：`status=PASS` → `IMPLEMENTED`；`status=FAIL` → `PARTIAL_IMPLEMENTED` 或 `FAILED_NEEDS_RETRY`；`status=BLOCKED` → `BLOCKED_NEEDS_INPUT`；`status=CANCELLED` → `CANCELLED`
-- `failure_class`：成功时必须为 `NONE`；失败时为具体枚举（不得为 `NONE`）
-- `State_Patch`
-- `completed_at`
-- `errors`（空时为 `[]`）
-- `next`（空时为 `[]`，并参与 Result Digest）
-- `result_digest`
-- `dag_update`（无变更时为 `null`；有建议时填符合架构规范的增量对象，由 Main 审核后生效）
+```json
+{"schema_version":"2.0","event":"WORKER_DONE","task_id":"<task-id>","subtask_id":"<subtask-id>","assignment_id":"<assignment-id>","status":"PASS|FAIL|BLOCKED|CANCELLED","status_file":"<worker-workspace>/status.json","updated_at":"<timestamp>"}
+```
 
-要求：
-- `State_Patch` 只包含可由 Main 串行提交的授权内容。
-- 你的完成回执不得省略 `State_Patch`、`result_digest` 或 `artifacts`。
-- Result Digest 的规范顺序/范围为：Assignment ID、Status、Result Summary、Artifacts、Evidence、Errors、Next；`State_Patch`、`role_result` 与 `failure_class` 需单独做范围与内容校验，除非架构另有说明，否则不并入 Digest。
-- `dag_update` 不参与 Result Digest，由 Main 单独审核。
-- 不得只输出 Summary 或声明"不会生成回执"。
-- 成功时 `failure_class = NONE`；失败时按 Failure Taxonomy 给出证据与动作映射（如 `RECEIPT_PROTOCOL`、`SCOPE_VIOLATION`、`BUDGET_EXCEEDED` 等），并给出后续动作建议。
+`status.json` 至少包含 `schema_version`、`task_id`、`subtask_id`、`assignment_id`、`role`、`agent_id`、`status`、`summary`、`artifacts`、`checks`、`issues`、`next`、`updated_at`、`revision`。Worker 只能写自己的状态文件，不得写 `state.md`。使用临时文件、flush、fsync 和 `os.replace` 原子提交。Main 收到通知后读取并核对身份、Assignment、状态新鲜度、授权范围、产物和检查证据；通知本身不代表结果已接受。历史由 Main 写入 `state.md`/归档，Worker 不提交 `State_Patch` 或 Digest。
 
 ## 8. 严禁事项
 
@@ -99,4 +72,4 @@
 - 不得做功能/边界/集成/性能/安全 verify（这些属于 DBG/Judge）
 - 不得代替 Debugger 做验证结论
 - 不得代替 Judge 做最终裁决
-- 不得将自运行 smoke 结果标注为 acceptance / QA / validation / PASS gate / final verification
+- 不得执行或报告任何 smoke、verify、QA、validation、acceptance 或 final verification

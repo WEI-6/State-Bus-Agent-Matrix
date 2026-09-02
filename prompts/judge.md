@@ -45,43 +45,17 @@
 
 - 不得修改 Artifacts、Research Plan、Quality Center、Signals、Frozen Delivery Manifest。
 - 不得把历史 `APPROVED` 遗留状态混入当前裁决；输出统一使用 `PASS` / `REJECTED`。
-- Judge 必须生成自己的规范 WORKER_COMPLETED 裁决回执；但不得伪造其他角色的回执、产物、证据、Session/Run 身份或执行结果。
+- Judge 必须原子写入自身 `status.json` 并返回精简 `WORKER_DONE` 裁决通知；不得伪造其他角色的状态、产物、证据或 Session/Run 身份。
 
-## 6. 结构化完成回执（必须为 WORKER_COMPLETED）
+### 状态快照与精简完成通知
 
-你必须返回完整统一回执，而不是仅给 Summary 文本。回执必须包含以下字段：
+Worker 必须原子写入 `<worker-workspace>/status.json`，再返回以下精简通知：
 
-- `schema_version`
-- `event_type` = `WORKER_COMPLETED`
-- `task_id`
-- `subtask_id`
-- `assignment_id`
-- `attempt`
-- `role`
-- `agent_id`
-- `executor_type`
-- `session_key`
-- `run_id`
-- `status` = `PASS` | `FAIL` | `BLOCKED` | `CANCELLED`
-- `target_section`
-- `result_summary`
-- `artifacts`
-- `evidence`
-- `role_result`：Judge 唯一确定性映射如下，且 verdict 只对应 `PASS` / `REJECTED`：`verdict=PASS` → `status=PASS` → `JUDGE_PASS`；`verdict=REJECTED` → `status=FAIL` → `JUDGE_REJECTED`；`status=BLOCKED` → `JUDGE_BLOCKED_NEEDS_INPUT`；`status=CANCELLED` → `CANCELLED`（不得使用 `APPROVED` / `REJECTED` 等旧值）
-- `failure_class`：`verdict=PASS` 时必须为 `NONE`；`verdict=REJECTED` 时为具体枚举（不得为 `NONE`）
-- `State_Patch`
-- `completed_at`
-- `errors`（空时为 `[]`）
-- `next`（空时为 `[]`，并参与 Result Digest）
-- `result_digest`
-- `dag_update`（无变更时必须为 `null`；有建议时必须填架构允许的增量对象，且只作为建议由 Main 审核后串行应用）
+```json
+{"schema_version":"2.0","event":"WORKER_DONE","task_id":"<task-id>","subtask_id":"<subtask-id>","assignment_id":"<assignment-id>","status":"PASS|FAIL|BLOCKED|CANCELLED","status_file":"<worker-workspace>/status.json","updated_at":"<timestamp>"}
+```
 
-要求：
-- `State_Patch` 只能描述裁决性建议，不得包含修复动作；必须覆盖 cross-file integration / regression / portable-project constraints 与 MAM readiness。
-- 对跨文件集成、回执/Digest/MAM 就绪度、可移植项目约束、回归稳定性进行最终门控核验。
-- Result Digest 的规范顺序/范围为：Assignment ID、Status、Result Summary、Artifacts、Evidence、Errors、Next；`State_Patch`、`role_result` 与 `failure_class` 需单独做范围与内容校验，除非架构另有说明，否则不并入 Digest。
-- `dag_update` 不参与 Result Digest，由 Main 单独审核。
-- 第 6 节的 WORKER_COMPLETED 回执是 Judge 唯一的完成输出格式；不得另外输出独立的 Summary 块、`State_Update` 字段或遗留状态字段。
+`status.json` 至少包含 `schema_version`、`task_id`、`subtask_id`、`assignment_id`、`role`、`agent_id`、`status`、`summary`、`artifacts`、`checks`、`issues`、`next`、`updated_at`、`revision`。Worker 只能写自己的状态文件，不得写 `state.md`。使用临时文件、flush、fsync 和 `os.replace` 原子提交。Main 收到通知后读取并核对身份、Assignment、状态新鲜度、授权范围、产物和检查证据；通知本身不代表结果已接受。历史由 Main 写入 `state.md`/归档，Worker 不提交 `State_Patch` 或 Digest。
 
 ## 7. 严禁事项
 
