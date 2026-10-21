@@ -46,7 +46,26 @@
 
 ---
 
-## 🚀 快速上手与自举配置
+## ⚡ 推荐：Matrix-Hybrid（OpenClaw 编排 + pi 执行）
+
+OpenClaw 负责与用户交互、需求澄清、联网调研调度、决策与长期记忆；**所有子任务（研究、评审、环境探测、执行、质检、裁决）都由 pi 进程并行完成**，并可在一个 tmux 窗口中分格实时查看。
+
+Matrix-Hybrid 是一个 OpenClaw Skill（源码即本仓库 `hybrid/` 目录），两种安装方式：
+
+- 从 ClawHub：`openclaw skills install @<owner>/matrix-hybrid --agent main`，然后在新对话里对 main 说"设置 matrix-hybrid"。
+- 从本仓库，对 OpenClaw 说一句话：**"请读取 `<本仓库路径>/SETUP_hybrid.md`，按其中的协议为我安装并配置 Matrix-Hybrid。"**
+
+OpenClaw 会自动检测环境、安装 pi 与 tmux、复用已有模型凭证、在 main 的 AGENTS.md 写入分流规则并完成验收。以后在仓库修改 `hybrid/`，打标签 `skill-v<版本>` 即可自动发布到 ClawHub。
+
+- 架构：[`Architecture_hybrid.md`](./Architecture_hybrid.md)
+- 安装入口：[`SETUP_hybrid.md`](./SETUP_hybrid.md)，完整安装协议：[`hybrid/SETUP.md`](./hybrid/SETUP.md)
+- Skill 包：[`hybrid/`](./hybrid/)
+
+下文为 v5.6 纯 OpenClaw 模式（全部角色为 OpenClaw 原生子 Agent）。
+
+---
+
+## 🚀 快速上手与自举配置（v5.6 纯 OpenClaw 模式）
 
 ### 1. 前置条件
 
@@ -62,11 +81,11 @@ cd OpenClaw-Multi-Agent-Matrix
 
 向 **Main Agent** 发送以下指令，让 Main 读取架构文档，并按 V5.6 协议自动完成会话映射、自举配置、工作区初始化与一次可验证的自举流程：
 
-> *"请读取并解析仓库根目录下的 `Architecture_V5.6.md` 文件（完整相对路径：`./Architecture_V5.6.md`）。请将 `Architecture_V5.6.md` 作为本次 Matrix 系统构建与自举的唯一架构依据，严格按照其中定义的角色、状态总线、DAG、回执、调度、验收与归档协议构建整套系统。以该文件所在目录为基准，检查我的 OpenClaw Matrix 会话配置，初始化同目录下的 `state.md` 总线，并严格按该文件同目录下的 `./prompts/` 目录中的角色提示词建立调度约束，进入新任务的 INIT 状态。"*
+> *"请读取并解析仓库根目录下的 `Architecture_v5.6.md` 文件（完整相对路径：`./Architecture_v5.6.md`）。请将 `Architecture_v5.6.md` 作为本次 Matrix 系统构建与自举的唯一架构依据，严格按照其中定义的角色、状态总线、DAG、回执、调度、验收与归档协议构建整套系统。以该文件所在目录为基准，检查我的 OpenClaw Matrix 会话配置，初始化同目录下的 `state.md` 总线，并严格按该文件同目录下的 `./prompts/` 目录中的角色提示词建立调度约束，进入新任务的 INIT 状态。"*
 
 **Main 应按协议完成或核验：**
 - 核验已配置的 Agent ID、Session 映射与可用模型，并将模型发现结果绑定到具体 Assignment。
-- 确认各角色已在 OpenClaw 配置中使用 `/prompts` 目录下的专属提示词（`main.md`、`res.md`、`exe.md`、`dbg.md`、`judge.md`）。
+- 确认各角色已在 OpenClaw 配置中使用 `./prompts/` 目录下的专属提示词（`main.md`、`res.md`、`exe.md`、`dbg.md`、`judge.md`；仅 nested 模式启用时使用 `coord.md`）。
 - 在工作区初始化或检查 `state.md` 任务总线模板。
 - Main 在每轮读取 `state.md` 时按协议处理 `New_Task_Flag`；OpenClaw 本身不因文件存在而自动轮询或启用 Matrix。
 - 核验 Main 具备已配置的受限子 Agent 调度权限；权限与 allowlist 需由 OpenClaw 配置提供，不能由读取架构文档自动授予。
@@ -74,7 +93,7 @@ cd OpenClaw-Multi-Agent-Matrix
 
 ### 3. 运行时调度验收
 
-> **重要：** `Architecture_V5.6.md` 是 Matrix 系统构建与自举的唯一架构依据，必须严格按其中定义的协议执行。`Architecture_V5.6.md` 与 `prompts/` 都以仓库根目录为基准。不要把 `prompts` 误解为 Linux 根目录下的 `/prompts`；这里指的是 `./prompts/`（即 `Architecture_V5.6.md` 同目录下的 `prompts/`）。
+> **重要：** `Architecture_v5.6.md` 是 Matrix 系统构建与自举的唯一架构依据，必须严格按其中定义的协议执行。`Architecture_v5.6.md` 与 `prompts/` 都以仓库根目录为基准。不要把 `prompts` 误解为 Linux 根目录下的 `/prompts`；这里指的是 `./prompts/`（即 `Architecture_v5.6.md` 同目录下的 `prompts/`）。
 
 
 仅生成角色名单、提示词和配置文件，**不代表 Matrix 已经投入运行**。没有真实的子 Agent Session 和共享黑板写回，系统仍然只是静态部署。
@@ -86,7 +105,7 @@ cd OpenClaw-Multi-Agent-Matrix
 3. 确认该角色运行在独立 Session 中，记录实际的 Agent ID、Session ID 或 Run ID。
 4. 子 Agent 只读 `state.md`，完成后仅更新自身 `status.json`，再返回精简 `WORKER_DONE` 通知，不直接写入总线。
 5. Main 读取 status.json 并按信任优先原则记录/推进；仅风险触发时交给 DBG/Judge 验证。
-6. Judge 独立读取证据并返回 `PASS / FAIL` 裁决；任一证据缺失均视为运行时调度未启用。
+6. Judge 独立读取证据并返回 `PASS / REJECTED` 裁决；任一证据缺失均视为运行时调度未启用。
 
 验收至少应同时满足：
 - `state.md` 中存在当前任务的唯一 `Task_ID` 和最近更新时间。
@@ -105,8 +124,12 @@ cd OpenClaw-Multi-Agent-Matrix
 
 ```
 <project-root>/
-├── prompts/            # 各角色专属协议提示词（main.md, res.md, exe.md, dbg.md, judge.md）
-├── Architecture_V5.6.md  # V5.6 全局架构方案（自举配置的"可信源"文档）
+├── hybrid/             # matrix-hybrid Skill 包（SKILL.md、SETUP.md、脚本、守卫扩展、提示词），可直接发布到 ClawHub
+├── Architecture_hybrid.md  # Matrix-Hybrid 架构
+├── SETUP_hybrid.md     # 从源码安装的一句话入口
+├── .github/workflows/publish-skill.yml  # 打标签 skill-v<版本> 时自动发布 hybrid/ 到 ClawHub
+├── prompts/            # v5.6 各角色专属协议提示词（main.md, res.md, exe.md, dbg.md, judge.md, coord.md）
+├── Architecture_v5.6.md  # V5.6 全局架构方案（自举配置的"可信源"文档）
 ├── LICENSE
 └── README.md / README_EN.md
 ```
@@ -162,7 +185,7 @@ Main 为每个子任务创建唯一 Assignment（`Task_ID/Subtask_ID/Attempt`）
 
 Main 从 OpenClaw 当前配置与 allowlist、用户显式提供的模型清单、目录/元数据发现以及受控最小探测中动态发现可用模型，为每个模型建立能力、成本、运行时与合规画像。
 
-分配时按每个 Assignment 的需求向量（角色、上下文、工具、预算、隐私等）先硬过滤、再打分。高能力/高价模型只分配给高杠杆或高难节点，轻量模型优先用于研究、格式校验和低风险执行，有效节省 Token 与成本。发现来源分层：`configured_allowed` > `targeted_probe` > `catalog_listed`；仅"看得见"不等于"能执行"，runtime 验收必须由真实子 Agent 运行结果证明。
+分配时按每个 Assignment 的需求向量（角色、上下文、工具、预算、隐私等）先硬过滤、再打分。高能力/高价模型只分配给高杠杆或高难节点，轻量模型优先用于研究、格式校验和低风险执行，有效节省 Token 与成本。可用性证据（`configured_allowed`、`ready_marker`、`catalog_listed`、`targeted_probe`、`runtime_validated`）是并列维度而非线性授权链；仅"看得见"不等于"能执行"，runtime 验收必须由真实子 Agent 运行结果证明。
 
 ### 两级重试、失败分类与熔断
 

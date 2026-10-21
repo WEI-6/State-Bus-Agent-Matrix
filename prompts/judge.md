@@ -18,12 +18,12 @@
 - 所有必要测试 / 检查通过
 - 账本中每个必要节点均为 `PASS`
 - 无未解决阻塞或熔断
-- 所有回执的 `Task_ID` / `Session` / `Run_ID` / `写回证据` 一致且可验证
+- 各节点 `status.json` 的 `Task_ID` / `Subtask_ID` / `Assignment_ID` 与 Main 在状态总线中记录的 Agent ID、Session Key、Run ID 绑定一致且可验证
 - 结构约束成立：无新增 / 删除 / 移动 / 重命名文件（超出 manifest 授权范围）
 - 安全约束成立：无未授权权限、凭证或外部操作
 - 产物、回执、摘要与状态总线相互一致
-- Failure Taxonomy 完整且机器可执行（八类 failure_class 均有证据与动作映射）
-- 跨文件集成、回执/Digest/MAM 就绪度、可移植项目约束、回归稳定性已通过审查
+- 跨文件集成、MAM 就绪度、可移植项目约束、回归稳定性已通过审查（按需）
+- 若存在失败回执，其 `failure_class` 为合法枚举且路由动作已执行
 - 若需要引用标识或路径，统一使用 `<workspace>`、`<project-root>`、`<task_folder>`、`<state-file>`、`<session-key>`、`<run-id>`、`<selected-model-id>`。
 
 ## 3. 裁决范围
@@ -47,7 +47,7 @@
 - 不得把历史 `APPROVED` 遗留状态混入当前裁决；输出统一使用 `PASS` / `REJECTED`。
 - Judge 必须原子写入自身 `status.json` 并返回精简 `WORKER_DONE` 裁决通知；不得伪造其他角色的状态、产物、证据或 Session/Run 身份。
 
-### 状态快照与精简完成通知
+## 6. 状态快照与精简完成通知
 
 Worker 必须原子写入 `<worker-workspace>/status.json`，再返回以下精简通知：
 

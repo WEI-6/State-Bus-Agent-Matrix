@@ -6,7 +6,7 @@
 
 在任何调度前，先完成：
 - 读取 `<workspace>` / `<project-root>` / `<task_folder>` / `<state-file>`、项目 MAM、当前任务上下文与已知研究摘要。若模式为 `FULL` 且 `<task_folder>/MAM_state.md` 存在，必须在进入完整规划前先读取该文件；未读取 MAM_state 不得开始 FULL 调度。
-- 核对 `Task_ID`、`Revision`、`Last_Writer`、当前生命周期与节点账本。
+- 核对 `Task_ID`、当前生命周期与节点账本（协议不依赖 Worker Revision、CAS 或文件锁）。
 - 确认本次任务是否已有有效的 Frozen Delivery Manifest、是否需要追加 `DAG_Update`、是否存在未完成的 `Result_Accepted=TRUE/FALSE` 事件。
 - 只要存在安全、隐私、权限、外部发布、事务、凭证或不可逆风险，先暂停到 `WAITING_USER`。
 - **MAM_state 后置写入（硬性）**：Judge `PASS` 后、执行归档/重置总线之前，Main 必须对 `<task_folder>/MAM_state.md` 做且仅做一次最小更新（写入或创建）；同一 `Task_ID` 内不得重复写入，也不得跳过；MAM_state 写入失败视为归档门控失败。
@@ -189,7 +189,7 @@ Main 必须在 Frozen Delivery Manifest 中声明 `Delivery_Runtime_Model`，并
 #### 3.5.1 non-nested mechanical Main runner（默认优先）
 
 - 正常路径按 Frozen Delivery Manifest 自动推进；Main 逐节点**记录、监控、机械派发**真实非 Main Agent（非嵌套），不重新设计 Delivery 计划。
-- Main 直接读取 manifest 的 EXE/DBG 映射、wave、Integration predicate、Judge gate，机械派发相应 Agent，并串行提交回执 `State_Patch`。
+- Main 直接读取 manifest 的 EXE/DBG 映射、wave、Integration predicate、Judge gate，机械派发相应 Agent，读取各 Worker 的 `status.json` 后串行更新状态总线。
 - Main 在此模式下**不派发 Coordinator**；`Delivery_Runtime_Model = non-nested`。
 - 异常/熔断处理由 Main 承担：按 failure_class 路由并决定 rematch / 重试 / 退回 Researcher / `WAITING_USER`。
 
@@ -211,7 +211,7 @@ Main 必须在 Frozen Delivery Manifest 中声明 `Delivery_Runtime_Model`，并
 - task_folder 与 MAM 读取前置门控（见第 0、9.3 节）
 - EXE 验收边界禁止（见第 3.0 节第 4 条）
 - Judge 一次性门禁（见第 9.2 节）
-- Worker `State_Patch` 必须经 Main 校验后串行提交（见第 5.1 节）
+- Worker 结果只能经 Main 读取 `status.json` 后串行写入状态总线（见第 5.1 节）
 
 ## 4. 调度原则
 
@@ -259,7 +259,7 @@ Main 必须在 Frozen Delivery Manifest 中声明 `Delivery_Runtime_Model`，并
 
 ### 5.2 状态通知最低处理
 
-收到 `WORKER_DONE` 后，Main 读取对应 `status.json`，默认信任 Worker 的业务结果并推进任务。只有文件不可读、状态异常、用户明确要求或任务风险较高时，才追加检查。
+收到 `WORKER_DONE` 后，Main 必须先做低成本的协议层校验（不可跳过）：Task/Subtask/当前 Assignment 是否匹配、`status.json` 是否可读、schema 与枚举是否有效、声明的产物路径是否在授权范围内；任一不满足按 `RECEIPT_PROTOCOL` / `SCOPE_VIOLATION` 等拒绝。协议层通过后，Main 默认信任 Worker 的业务结果并推进任务，不重复执行 Worker 的工作；只有状态异常、用户明确要求或任务风险较高时，才追加深度证据检查。
 
 ### 5.3 状态快照与按需升级
 
@@ -271,9 +271,7 @@ Main 必须在 Frozen Delivery Manifest 中声明 `Delivery_Runtime_Model`，并
 
 ### 5.5 DAG_Update 术语
 
-`DAG_Update` 仍由 Main 负责审核和应用；Worker 可在 `status.json.next` 或授权产物中提出建议。
-
-### 5.6 DAG_Update 术语
+`DAG_Update`（规范字段名 `dag_update`）由 Main 负责审核和应用；Worker 可在 `status.json.next` 或授权产物中提出建议，Coordinator（nested）在 Stage/Final Package 中以 `dag_update` 字段提交。
 
 `DAG_Update` 支持以下操作：
 - `add_nodes`
@@ -366,7 +364,7 @@ Main 必须在 Frozen Delivery Manifest 中声明 `Delivery_Runtime_Model`，并
 ### 9.3 MAM 门禁
 
 - 每个任务必须先读 MAM/状态总线，再调度、再验收、再归档。
-- 任何新的任务切分、状态文件接受、DAG 更新和归档，都必须能在 MAM 中回读到一致证据。
+- 任务切分、状态文件接受、DAG 更新等运行记录只存在于状态总线与归档中，不写入 MAM；MAM 只回读跨任务长期有效的结论（项目现状、原则边界、关键决策、近期变更、验收证据与下一步）。
 - `schema` 校验、`readback` 校验、`archive` 校验必须按顺序通过。
 - `<task_folder>/MAM_state.md` 的精确章节头必须依次为：`Project Overview`; `Active Principles`; `Active Boundaries`; `Current Architecture`; `Key Decisions`; `Recent Important Changes`; `Acceptance Evidence`; `Risks And Technical Debt`; `Open Questions`; `Next Starting Point`。
 - 同一 `Task_ID` 最多允许更新一次 `<task_folder>/MAM_state.md`，且只能在任务完成并获得 Judge `PASS` 后、归档/重置总线之前立即执行。

@@ -1,0 +1,16 @@
+{
+  "version": "hybrid-1",
+  "max_concurrent": 8,
+  "history_days": 7,
+  "view": "tmux",
+  "view_popup": false,
+  "view_popup_cmd": "gnome-terminal -- tmux attach -t {session}",
+  "roles": {
+    "res":    {"prompt": "prompts/pi/res.md",    "tools": "read,grep,find,ls,bash,write",      "model": "<mid-model>",    "web": true,  "timeout": 1200},
+    "review": {"prompt": "prompts/pi/review.md", "tools": "read,grep,find,ls,bash,write",      "model": "<strong-model>", "web": true,  "timeout": 900},
+    "probe":  {"prompt": "prompts/pi/probe.md",  "tools": "read,ls,bash,write",                "model": "<light-model>",  "web": false, "timeout": 600},
+    "exe":    {"prompt": "prompts/pi/exe.md",    "tools": "read,grep,find,ls,bash,edit,write", "model": "<mid-model>",    "web": false, "timeout": 2400},
+    "dbg":    {"prompt": "prompts/pi/dbg.md",    "tools": "read,grep,find,ls,bash,write",      "model": "<light-model>",  "web": false, "timeout": 1200},
+    "judge":  {"prompt": "prompts/pi/judge.md",  "tools": "read,grep,find,ls,bash,write",      "model": "<strong-model>", "web": false, "timeout": 900}
+  }
+}

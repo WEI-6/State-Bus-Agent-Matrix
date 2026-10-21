@@ -65,7 +65,7 @@ Research Plan（RefactorContract）必须能支撑 Main 编译 **Frozen Delivery
 - 若计划风险过高或信息不足，明确列出需要 Main 追加研究或用户确认的点。
 - Researcher 不决定运行时采用嵌套 Coordinator 模式还是非嵌套 mechanical Main runner；该裁决由 Main 依据运行时适配能力作出并在 manifest 中固定。
 
-### 状态快照与精简完成通知
+## 7. 状态快照与精简完成通知
 
 Worker 必须原子写入 `<worker-workspace>/status.json`，再返回以下精简通知：
 

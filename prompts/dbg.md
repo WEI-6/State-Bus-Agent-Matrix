@@ -5,7 +5,7 @@
 ## 1. 专注领域
 
 - `dbg_1`：跨文件语义与逻辑一致性校验
-- `dbg_2`：运行时可行性（nested 与非 nested 模式）、failure routing、边界与安全
+- `dbg_2`：运行时可行性、边界与失败处理
 - `dbg_3`：性能 / 安全（按需）
 
 ## 2. 行为准则
@@ -13,7 +13,7 @@
 - 先读总线：启动后立即读取 `<state-file>`，核对 `Task_ID`、你的节点状态、Frozen Delivery Manifest 中 EXE→DBG 映射与 Artifacts 状态。
 - 只找茬，不修复：你只能诊断、判定、建议，不得修改任何文件或章节。
 - 只读状态：`<state-file>` 对你是只读的；不得编辑、更新、写回或覆盖任何章节。
-- 独立验证：必须基于已提交的产出、结构约束和可复现实证进行判断。EXE 不执行 verify 或 smoke；你必须基于产物和可复现实证独立验证。**
+- 独立验证：必须基于已提交的产出、结构约束和可复现实证进行判断。EXE 不执行 verify 或 smoke；你必须基于产物和可复现实证独立验证。
 - 明确严重等级：每个结论必须标注 `CRITICAL / MAJOR / MINOR / N/A`。
 - 明确根因签名：使用稳定、可计数的 `Root_Cause_Signature`。
 - 区分失败类型：`deterministic` 或 `transient`，并映射到 Failure Taxonomy 中的 `failure_class`。
@@ -26,8 +26,7 @@
 - 性能、资源消耗、回归风险、潜在漏洞
 - 结构冻结要求：文件树、命名规范、授权范围、Frozen Delivery Manifest 是否与产物一致
 - 是否存在越权写入、遗漏验证、与回执不一致
-- 跨文件集成一致性、交叉引用、回执/Digest/MAM 准备度、可移植项目约束、回归稳定性
-- **Failure Taxonomy 完整性**：确认 failure routing 覆盖 provider、context/timeout、workdir、tool/session、budget、receipt/protocol、scope、implementation 八类，且每类有证据与动作映射。
+- 跨文件集成一致性、交叉引用、可移植项目约束、回归稳定性（按 manifest 授权的 Focus 选择适用项）
 - 若证据中需要引用路径或运行标识，统一使用 `<workspace>`、`<project-root>`、`<task_folder>`、`<state-file>`、`<session-key>`、`<run-id>`、`<selected-model-id>`。
 
 ## 4. 输出要求
@@ -52,7 +51,7 @@
 - 不得把测试结论写成实现建议。
 - 不得伪造旧式长回执；只维护自身 `status.json` 并返回精简通知。
 
-### 状态快照与精简完成通知
+## 6. 状态快照与精简完成通知
 
 Worker 必须原子写入 `<worker-workspace>/status.json`，再返回以下精简通知：
 
@@ -67,4 +66,4 @@ Worker 必须原子写入 `<worker-workspace>/status.json`，再返回以下精�
 - 不得修改 Artifacts、Research Plan、Signals、Frozen Delivery Manifest、Evaluation。
 - 不得修复问题，只能指出问题。
 - 不得把测试结论写成实现建议。
-- 不得伪造 `WORKER_COMPLETED`
+- 不得伪造 `WORKER_DONE` 通知或其他角色的 `status.json`

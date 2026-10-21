@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Matrix-Hybrid JOB launcher (Architecture_hybrid.md §6.2).
+
+Runs the frozen job script <mx-home>/runtime/nodes/<node-id>/job.sh (written by an EXE node,
+approved in the plan) for the current task (runtime/task.json). No LLM is involved.
+Writes job.log and status.json -- one copy each, overwritten on every attempt -- prints MX_DONE.
+
+Usage:
+  mx-job-run <node-id> <attempt> [--cwd DIR] [--detach] [--timeout SEC]
+
+--detach  run under `systemd-run --user` (or nohup) so the job survives a Gateway restart;
+          the launcher returns immediately with MX_STARTED, and status.json appears on exit.
+"""
+import argparse
+import hashlib
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+sys.dont_write_bytecode = True  # never write __pycache__ into the skill folder
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import mxlib  # noqa: E402
+
+ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def write_status(path, a, status, fc, summary, extra=None):
+    st = {
+        "schema_version": "hybrid-1", "task_id": a.task_id, "node_id": a.node_id, "attempt": a.attempt,
+        "role": "job", "status": status, "failure_class": fc, "summary": summary,
+        "artifacts": [], "metrics": {}, "contract_check": [], "assumptions": [], "issues": [],
+        "recommendation": "", "updated_at": mxlib.now(),
+    }
+    st.update(extra or {})
+    mxlib.atomic_write_json(path, st)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="mx-job-run")
+    ap.add_argument("node_id")
+    ap.add_argument("attempt", type=int)
+    ap.add_argument("--cwd")
+    ap.add_argument("--detach", action="store_true")
+    ap.add_argument("--timeout", type=int, default=0, help="0 = no limit")
+    ap.add_argument("--_inner", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_args()
+    if not ID_RE.match(a.node_id):
+        mxlib.die(f"invalid node-id {a.node_id!r}")
+    task = mxlib.current_task()
+    if not task:
+        mxlib.die("no current task: run `mx-task new <task-id> <task_folder>` first")
+    a.task_id = task["task_id"]
+    task_folder = task["task_folder"]
+    nd = mxlib.node_dir(a.node_id)
+    job = os.path.join(nd, "job.sh")
+    status_path = os.path.join(nd, "status.json")
+    log = os.path.join(nd, "job.log")
+    if not os.path.isfile(job):
+        mxlib.die(f"job.sh not found: {job}")
+
+    # Integrity: if Main froze a hash in job.sha256, the script must match it.
+    sha_file = os.path.join(nd, "job.sha256")
+    digest = hashlib.sha256(open(job, "rb").read()).hexdigest()
+    if os.path.isfile(sha_file) and open(sha_file).read().split()[0] != digest:
+        write_status(status_path, a, "FAIL", "SCOPE_VIOLATION", "job.sh changed after it was frozen")
+        print(f"MX_DONE {a.task_id} {a.node_id} {a.attempt} FAIL SCOPE_VIOLATION", flush=True)
+        return
+
+    if a.detach and not a._inner:
+        inner = [sys.executable, os.path.realpath(__file__), a.node_id,
+                 str(a.attempt), "--_inner", "--timeout", str(a.timeout)] + (["--cwd", a.cwd] if a.cwd else [])
+        unit = f"mx-job-{a.node_id}".replace("_", "-")
+        subprocess.run(["systemctl", "--user", "reset-failed", unit], capture_output=True)
+        if subprocess.run(["sh", "-c", "command -v systemd-run"], capture_output=True).returncode == 0:
+            r = subprocess.run(["systemd-run", "--user", "--collect", f"--unit={unit}",
+                                f"--setenv=MX_HOME={mxlib.MX_HOME}", *inner],
+                               capture_output=True, text=True)
+            how = f"systemd unit {unit}"
+        else:
+            r = subprocess.run(["sh", "-c", f"nohup {shlex.join(inner)} >/dev/null 2>&1 &"], capture_output=True, text=True)
+            how = "nohup"
+        if r.returncode != 0:
+            write_status(status_path, a, "FAIL", "TOOL_OR_ENV", f"detach failed: {r.stderr.strip()}")
+            print(f"MX_DONE {a.task_id} {a.node_id} {a.attempt} FAIL TOOL_OR_ENV", flush=True)
+            return
+        print(f"MX_STARTED {a.task_id} {a.node_id} {a.attempt} detached via {how}", flush=True)
+        return
+
+    workdir = os.path.realpath(a.cwd or task_folder)
+    env = dict(os.environ, MX_TASK=a.task_id, MX_NODE=a.node_id, MX_NODE_DIR=nd, MX_TASK_FOLDER=task_folder)
+    start = time.time()
+    # previous attempt's outputs are replaced, not kept
+    for f in (status_path, os.path.join(nd, "metrics.json")):
+        if os.path.exists(f):
+            os.remove(f)
+    with open(log, "wb") as lf:
+        lf.write(f"\n=== MX JOB {a.node_id} attempt {a.attempt} start {mxlib.now()} sha256 {digest} ===\n".encode())
+        lf.flush()
+        p = subprocess.Popen(["bash", job], cwd=workdir, env=env, stdout=lf, stderr=subprocess.STDOUT,
+                             start_new_session=True)
+        try:
+            rc = p.wait(timeout=a.timeout or None)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, 15)
+            time.sleep(10)
+            if p.poll() is None:
+                os.killpg(p.pid, 9)
+            rc = 124
+        lf.write(f"=== MX JOB end {mxlib.now()} exit {rc} ===\n".encode())
+
+    dur = int(time.time() - start)
+    metrics = {"duration_s": dur, "exit_code": rc}
+    mf = os.path.join(nd, "metrics.json")  # job.sh may write its own metrics here
+    extra = mxlib.read_json(mf)
+    if isinstance(extra, dict):
+        metrics.update(extra)
+    if rc == 0:
+        write_status(status_path, a, "PASS", "NONE", f"job finished in {dur}s", {"metrics": metrics, "artifacts": [log]})
+        print(f"MX_DONE {a.task_id} {a.node_id} {a.attempt} PASS NONE", flush=True)
+    else:
+        fc = "CONTEXT_OR_TIMEOUT" if rc == 124 else "TOOL_OR_ENV"
+        write_status(status_path, a, "FAIL", fc, f"job exited {rc} after {dur}s; see job.log",
+                     {"metrics": metrics, "artifacts": [log]})
+        print(f"MX_DONE {a.task_id} {a.node_id} {a.attempt} FAIL {fc}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

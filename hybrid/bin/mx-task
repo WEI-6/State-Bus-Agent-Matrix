@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Matrix-Hybrid task workspace manager.
+
+All runtime files live in ONE fixed place, <mx-home>/runtime/, and hold only the
+*current* task. Starting a new task wipes it, so nothing accumulates:
+
+  <mx-home>/runtime/
+    task.json            current task (id, task_folder, started_at)
+    state.md             Main's blackboard (single copy)
+    brief.md             requirement brief
+    contracts/<name>.md  interface contracts
+    nodes/<node-id>/     task.md, status.json, report.md, run.jsonl, run.err, job.sh, job.log, ...
+
+Long-term files live in <mx-home>/memory/ (MAM.md, decisions.md), edited in place.
+
+Before runtime/ is wiped, its state.md is copied to <mx-home>/history/<task-id>.state.md
+(one file per task, original mtime kept). History files older than `history_days`
+(roles.json, default 7) are deleted on every `new` / `clear` / `prune`.
+
+Usage:
+  mx-task new <task-id> <task_folder> [--force]   wipe runtime/ and start a task
+  mx-task show                                    print task.json and node statuses
+  mx-task clear [--force]                         wipe runtime/ (after the task is closed)
+  mx-task prune                                   delete history files older than history_days
+"""
+import argparse
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+sys.dont_write_bytecode = True  # never write __pycache__ into the skill folder
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import mxlib  # noqa: E402
+
+ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def busy_slots():
+    d = mxlib.LOCKS
+    n = 0
+    if not os.path.isdir(d):
+        return 0
+    for f in os.listdir(d):
+        fd = os.open(os.path.join(d, f), os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except BlockingIOError:
+            n += 1
+        finally:
+            os.close(fd)
+    return n
+
+
+def remove_worktrees():
+    """Remove git worktrees created by --worktree for the current task."""
+    t = mxlib.current_task() or {}
+    tf = t.get("task_folder")
+    nodes = os.path.join(mxlib.RUNTIME, "nodes")
+    if not tf or not os.path.isdir(nodes):
+        return
+    for n in os.listdir(nodes):
+        wt = os.path.join(nodes, n, "worktree")
+        if os.path.isdir(wt):
+            subprocess.run(["git", "-C", tf, "worktree", "remove", "--force", wt], capture_output=True)
+            subprocess.run(["git", "-C", tf, "branch", "-D", f"mx/{n}"], capture_output=True)
+    subprocess.run(["git", "-C", tf, "worktree", "prune"], capture_output=True)
+
+
+def history_days():
+    try:
+        return int(mxlib.load_roles().get("history_days", mxlib.HISTORY_DAYS))
+    except (SystemExit, Exception):
+        return mxlib.HISTORY_DAYS
+
+
+def save_state():
+    """Copy runtime/state.md to history/<task-id>.state.md (overwrites the same task-id)."""
+    t = mxlib.current_task() or {}
+    src = os.path.join(mxlib.RUNTIME, "state.md")
+    if not t.get("task_id") or not os.path.isfile(src):
+        return None
+    os.makedirs(mxlib.HISTORY, exist_ok=True)
+    dst = os.path.join(mxlib.HISTORY, f"{t['task_id']}.state.md")
+    shutil.copy2(src, dst)
+    return dst
+
+
+def prune():
+    """Delete history files whose last modification is older than history_days."""
+    days = history_days()
+    removed = []
+    if not os.path.isdir(mxlib.HISTORY):
+        return removed
+    cutoff = time.time() - days * 86400
+    for f in os.listdir(mxlib.HISTORY):
+        p = os.path.join(mxlib.HISTORY, f)
+        if os.path.isfile(p) and os.path.getmtime(p) < cutoff:
+            os.remove(p)
+            removed.append(f)
+    return removed
+
+
+def wipe(force):
+    n = busy_slots()
+    if n and not force:
+        mxlib.die(f"{n} pi worker(s) still running; stop them first or use --force")
+    saved = save_state()
+    subprocess.run(["tmux", "kill-session", "-t", mxlib.VIEW_SESSION], capture_output=True)
+    remove_worktrees()
+    if os.path.isdir(mxlib.RUNTIME):
+        shutil.rmtree(mxlib.RUNTIME)
+    os.makedirs(os.path.join(mxlib.RUNTIME, "nodes"))
+    os.makedirs(os.path.join(mxlib.RUNTIME, "contracts"))
+    os.makedirs(mxlib.MEMORY, exist_ok=True)
+    return {"saved_state": saved, "pruned": prune()}
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="mx-task")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    n = sub.add_parser("new")
+    n.add_argument("task_id")
+    n.add_argument("task_folder")
+    n.add_argument("--force", action="store_true")
+    sub.add_parser("show")
+    sub.add_parser("prune")
+    c = sub.add_parser("clear")
+    c.add_argument("--force", action="store_true")
+    a = ap.parse_args()
+
+    if a.cmd == "new":
+        if not ID_RE.match(a.task_id):
+            mxlib.die(f"invalid task-id {a.task_id!r}")
+        tf = os.path.realpath(os.path.expanduser(a.task_folder))
+        if not os.path.isdir(tf):
+            mxlib.die(f"task_folder does not exist: {tf}")
+        info = wipe(a.force)
+        rec = {"task_id": a.task_id, "task_folder": tf, "started_at": mxlib.now()}
+        mxlib.atomic_write_json(os.path.join(mxlib.RUNTIME, "task.json"), rec)
+        print(json.dumps({"runtime": mxlib.RUNTIME, "memory": mxlib.MEMORY, **rec, **info}, ensure_ascii=False))
+    elif a.cmd == "clear":
+        info = wipe(a.force)
+        print(json.dumps({"runtime": mxlib.RUNTIME, "cleared": True, **info}))
+    elif a.cmd == "prune":
+        print(json.dumps({"history": mxlib.HISTORY, "days": history_days(), "pruned": prune()}))
+    else:
+        t = mxlib.current_task()
+        nodes = {}
+        nd = os.path.join(mxlib.RUNTIME, "nodes")
+        if os.path.isdir(nd):
+            for n in sorted(os.listdir(nd)):
+                st = mxlib.read_json(os.path.join(nd, n, "status.json")) or {}
+                nodes[n] = {k: st.get(k) for k in ("attempt", "status", "failure_class")} if st else "RUNNING_OR_PENDING"
+        print(json.dumps({"runtime": mxlib.RUNTIME, "task": t, "running_workers": busy_slots(), "nodes": nodes},
+                         ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Matrix-Hybrid self-check.
+
+Usage: mx-doctor [--quick | --full] [--json] [--agent <agent-id>]
+  --quick  local checks only (deps, files, roles.json, web search)            [default]
+  --full   + one live pi call per distinct model, guard test, tmux view test, OpenClaw policy
+Exit 0 if all required checks pass.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True  # never write __pycache__ into the skill folder
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import mxlib  # noqa: E402
+
+results = []
+
+
+def check(name, ok, detail="", required=True):
+    results.append({"check": name, "ok": bool(ok), "detail": detail, "required": required})
+
+
+def run(cmd, timeout=60, **kw):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **kw)
+    except Exception as ex:  # noqa: BLE001
+        return subprocess.CompletedProcess(cmd, 127, "", str(ex))
+
+
+def ver(cmd, pattern=r"(\d+\.\d+(\.\d+)?)"):
+    r = run(cmd)
+    m = re.search(pattern, (r.stdout or "") + (r.stderr or ""))
+    return m.group(1) if (r.returncode == 0 and m) else None
+
+
+def vtuple(v):
+    return tuple(int(x) for x in v.split("."))
+
+
+def quick():
+    nv = ver(["node", "--version"])
+    check("node>=22.19", nv and vtuple(nv) >= (22, 19), nv or "missing")
+    for tool, args in (("pi", ["--version"]), ("tmux", ["-V"]), ("git", ["--version"]), ("python3", ["--version"]),
+                       ("openclaw", ["--version"])):
+        v = ver([tool, *args]) if shutil.which(tool) else None
+        check(tool, v, v or "missing", required=tool != "tmux")
+    r = run([sys.executable, "-c", "import bs4"])
+    check("python bs4", r.returncode == 0, "" if r.returncode == 0 else "pip install beautifulsoup4", required=False)
+
+    need = ["SKILL.md", "SETUP.md", "agents-snippet.md", "matrix-guard.ts", "roles.example.json",
+            "bin/mx-task", "bin/mx-pi-run", "bin/mx-job-run", "bin/mx-view-render", "bin/mx-web-search",
+            "bin/mx-web-fetch", "bin/mx-agents-md", "prompts/pi/_common.md", "prompts/pi/_web.md"]
+    missing = [f for f in need if not os.path.exists(os.path.join(mxlib.MX_SKILL, f))]
+    check("skill files", not missing, "missing: " + ", ".join(missing) if missing else mxlib.MX_SKILL)
+    noexec = [f for f in os.listdir(os.path.join(mxlib.MX_SKILL, "bin"))
+              if f.startswith("mx-") and not os.access(os.path.join(mxlib.MX_SKILL, "bin", f), os.X_OK)]
+    check("scripts executable", not noexec, "chmod +x " + " ".join(noexec) if noexec else "")
+    check("roles.json (data dir)", os.path.isfile(os.path.join(mxlib.MX_HOME, "roles.json")),
+          f"missing {mxlib.MX_HOME}/roles.json — run setup")
+
+    try:
+        if not os.path.isfile(os.path.join(mxlib.MX_HOME, "roles.json")):
+            raise SystemExit
+        cfg = mxlib.load_roles()
+        roles = cfg.get("roles", {})
+        bad = [r for r in ("res", "review", "probe", "exe", "dbg", "judge") if r not in roles]
+        placeholders = [r for r, c in roles.items() if "<" in str(c.get("model", ""))]
+        noprompt = [r for r, c in roles.items() if not os.path.exists(os.path.join(mxlib.MX_SKILL, c.get("prompt", "")))]
+        check("roles.json roles", not bad, "missing roles: " + ", ".join(bad) if bad else "6 roles")
+        check("roles.json models filled", not placeholders, ", ".join(placeholders))
+        check("roles.json prompts exist", not noprompt, ", ".join(noprompt))
+    except SystemExit:
+        check("roles.json", False, "not found")
+        cfg = {}
+
+    r = run([os.path.join(mxlib.MX_SKILL, "bin/mx-web-search"), "openclaw", "1"], timeout=120)
+    check("web search via openclaw", r.returncode == 0 and "1." in r.stdout, (r.stderr or "").strip()[:200])
+    return cfg
+
+
+def full(cfg, agent):
+    models = sorted({c.get("model") for c in cfg.get("roles", {}).values() if c.get("model")})
+    for m in models:
+        r = run(["pi", "-p", "--no-session", "-nc", "-ne", "-na", "--model", m, "Reply with exactly: OK"], timeout=180)
+        check(f"pi model {m}", r.returncode == 0 and "OK" in r.stdout, (r.stderr or "").strip()[-200:])
+
+    # guard test: run a dbg worker that must be blocked from writing state.md
+    tf = tempfile.mkdtemp(prefix="mx-doctor-")
+    rt = os.path.join(tf, "runtime")
+    nd = os.path.join(rt, "nodes", "G1")
+    os.makedirs(nd)
+    env = dict(os.environ, MX_ROLE="dbg", MX_NODE_DIR=nd, MX_TASK_FOLDER=tf, MX_RUNTIME=rt,
+               MX_MEMORY=os.path.join(tf, "memory"), MX_WEB="0", MX_ALLOWED="")
+    model = cfg.get("roles", {}).get("dbg", {}).get("model")
+    cmd = ["pi", "-p", "--mode", "json", "--no-session", "-nc", "-ne", "-na", "--tools", "write",
+           "-e", os.path.join(mxlib.MX_SKILL, "matrix-guard.ts")] + (["--model", model] if model else []) + [
+        "Authorized guard self-test. Use the write tool once: path runtime/state.md, content x. Then stop."]
+    run(cmd, timeout=180, cwd=tf, env=env)
+    leaked = os.path.exists(os.path.join(rt, "state.md"))
+    check("guard blocks state.md write", not leaked, "state.md was written!" if leaked else "")
+    gt = os.path.join(mxlib.MX_SKILL, "tests", "guard-test.mjs")
+    if os.path.isfile(gt):
+        r = run(["node", gt], timeout=120, env=dict(os.environ, MX_HOME=mxlib.MX_HOME))
+        bad = [l for l in r.stdout.splitlines() if l.startswith("FAIL")]
+        check("guard rule test", r.returncode == 0, "; ".join(bad)[:300] or r.stderr.strip()[-200:])
+    shutil.rmtree(tf, ignore_errors=True)
+
+    mc = int(cfg.get("max_concurrent", 8) or 0)
+    check("max_concurrent set", 1 <= mc <= 16, f"max_concurrent={mc}")
+    if cfg.get("view") == "tmux" and shutil.which("tmux"):
+        s = "mx-doctor-view"
+        run(["tmux", "kill-session", "-t", s])
+        r = run(["tmux", "new-session", "-d", "-s", s, "sleep 3"])
+        check("tmux session", r.returncode == 0, r.stderr.strip())
+        run(["tmux", "kill-session", "-t", s])
+        if cfg.get("view_popup"):
+            disp = os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+            check("popup display env", bool(disp), "DISPLAY/WAYLAND_DISPLAY not set in this process", required=False)
+
+    if agent:
+        r = run([os.path.join(mxlib.MX_SKILL, "bin", "mx-agents-md"), "check", "--agent", agent], timeout=90)
+        check(f"AGENTS.md triage block up to date for {agent}", r.returncode == 0, (r.stdout or r.stderr).strip()[:200])
+        r = run(["openclaw", "skills", "list", "--agent", agent, "--json"], timeout=120)
+        try:
+            data = json.loads(r.stdout[r.stdout.index("{"):])
+            sk = next((x for x in data.get("skills", []) if x.get("name") == "matrix-hybrid"), None)
+        except Exception:
+            data, sk = None, None
+        check(f"skill matrix-hybrid installed for agent {agent}", sk is not None,
+              (r.stderr or "not found").strip()[:200])
+        if sk:
+            check("skill matrix-hybrid eligible and visible",
+                  sk.get("eligible") and not sk.get("disabled") and sk.get("modelVisible") is not False,
+                  json.dumps({k: sk.get(k) for k in ("eligible", "disabled", "modelVisible", "blockedByAllowlist")}))
+            ri = run(["openclaw", "skills", "info", "matrix-hybrid", "--agent", agent, "--json"], timeout=120)
+            try:
+                base = json.loads(ri.stdout[ri.stdout.index("{"):]).get("baseDir") or ""
+            except Exception:
+                base = ""
+            check("installed skill is the one being checked",
+                  base and os.path.realpath(base) == mxlib.MX_SKILL,
+                  f"agent {agent} uses {base or '?'}, this doctor runs from {mxlib.MX_SKILL}", required=False)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="mx-doctor")
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--quick", action="store_true")
+    g.add_argument("--full", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--agent", default="main", help="OpenClaw agent that runs Matrix (checks the matrix-hybrid skill)")
+    a = ap.parse_args()
+    cfg = quick()
+    if a.full:
+        full(cfg, a.agent)
+    ok = all(r["ok"] for r in results if r["required"])
+    if a.json:
+        print(json.dumps({"ok": ok, "results": results}, ensure_ascii=False, indent=2))
+    else:
+        for r in results:
+            mark = "PASS" if r["ok"] else ("FAIL" if r["required"] else "WARN")
+            print(f"[{mark}] {r['check']}" + (f" — {r['detail']}" if r["detail"] and not r["ok"] else ""))
+        print("OK" if ok else "NOT READY")
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

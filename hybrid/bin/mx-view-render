@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Render a pi `--mode json` event stream (stdin) as readable text for a tmux pane.
+
+Usage: ... | mx-view-render <node-id> <role>
+Never fails: rendering problems must not affect the worker.
+"""
+import json
+import sys
+import time
+
+node = sys.argv[1] if len(sys.argv) > 1 else "?"
+role = sys.argv[2] if len(sys.argv) > 2 else "?"
+C = {"head": "\033[1;36m", "tool": "\033[33m", "err": "\033[31m", "ok": "\033[1;32m", "dim": "\033[2m", "end": "\033[0m"}
+start = time.time()
+
+
+def out(s=""):
+    try:
+        print(s, flush=True)
+    except BrokenPipeError:
+        pass
+
+
+def short(v, n=90):
+    s = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+    s = " ".join(s.split())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+out(f"{C['head']}[{node}] {role} · pi worker started{C['end']}")
+tokens = 0
+for line in sys.stdin:
+    try:
+        e = json.loads(line)
+    except Exception:
+        continue
+    t = e.get("type")
+    if t == "session":
+        out(f"{C['dim']}session {e.get('id', '')}  cwd {e.get('cwd', '')}{C['end']}")
+    elif t == "tool_execution_start":
+        args = e.get("args") or {}
+        main = args.get("command") or args.get("path") or args.get("pattern") or args
+        out(f"{C['tool']}→ {e.get('toolName')} {short(main)}{C['end']}")
+    elif t == "tool_execution_end" and e.get("isError"):
+        res = e.get("result") or {}
+        txt = ""
+        for p in res.get("content") or []:
+            if p.get("type") == "text":
+                txt = p.get("text", "")
+                break
+        out(f"{C['err']}  ✗ {short(txt, 120)}{C['end']}")
+    elif t == "turn_end":
+        msg = e.get("message") or {}
+        u = msg.get("usage") or {}
+        tokens += int(u.get("totalTokens") or 0)
+        for p in msg.get("content") or []:
+            if p.get("type") == "text" and p.get("text", "").strip():
+                text = p["text"].strip()
+                out(text if len(text) < 1200 else text[:1200] + " …")
+        if msg.get("errorMessage"):
+            out(f"{C['err']}{short(msg['errorMessage'], 200)}{C['end']}")
+
+out(f"{C['ok']}[{node}] finished · {int(time.time() - start)}s · {tokens} tokens{C['end']}")

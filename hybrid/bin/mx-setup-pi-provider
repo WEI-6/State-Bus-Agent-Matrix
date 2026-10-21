@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Make an OpenClaw model provider available to pi (SETUP_hybrid S5, method ①).
+
+Usage:
+  mx-setup-pi-provider --list
+  mx-setup-pi-provider --from-openclaw <provider-id> [--as <pi-provider-id>] [--models id,id]
+  mx-setup-pi-provider --test <provider/model>
+
+Reads the OpenClaw config file directly (inside this process) and writes ~/.pi/agent/models.json
+(merge, backup first) and, for plaintext keys, ~/.pi/agent/auth.json (mode 600).
+NEVER prints API keys. Output is metadata + OK/FAIL only.
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+OC_CONFIG = os.environ.get("OPENCLAW_CONFIG_PATH") or os.path.expanduser("~/.openclaw/openclaw.json")
+PI_DIR = os.environ.get("PI_CODING_AGENT_DIR") or os.path.expanduser("~/.pi/agent")
+SUPPORTED_API = {"openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"}
+MODEL_KEYS = {"id", "name", "reasoning", "input", "contextWindow", "maxTokens", "cost"}
+
+
+def load_json5(path):
+    with open(path, encoding="utf-8") as f:
+        txt = f.read()
+    try:
+        return json.loads(txt)
+    except json.JSONDecodeError:
+        # OpenClaw accepts JSON5; fall back to node's JSON5-ish eval via openclaw's bundled parser
+        r = subprocess.run(["node", "-e", "const f=require('fs');const t=f.readFileSync(process.argv[1],'utf8');"
+                            "console.log(JSON.stringify((0,eval)('('+t+')')))", path],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            sys.exit("mx-setup-pi-provider: cannot parse OpenClaw config")
+        return json.loads(r.stdout)
+
+
+def backup(path):
+    """One backup per file, fixed name <file>.bak-mx; keeps the first (pre-Matrix) version."""
+    if not os.path.exists(path):
+        return None
+    b = f"{path}.bak-mx"
+    if not os.path.exists(b):
+        shutil.copy2(path, b)
+    return b
+
+
+def write_private_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp-mx"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def providers():
+    cfg = load_json5(OC_CONFIG)
+    return (cfg.get("models") or {}).get("providers") or {}
+
+
+def cmd_list():
+    for pid, p in providers().items():
+        key = p.get("apiKey")
+        kind = "none" if key is None else ("env" if isinstance(key, str) and key.startswith("$")
+                                           else "secretref" if isinstance(key, dict) else "plaintext")
+        ok = p.get("api") in SUPPORTED_API
+        print(json.dumps({"provider": pid, "api": p.get("api"), "baseUrl": p.get("baseUrl"),
+                          "key": kind, "pi_compatible": ok,
+                          "models": [m.get("id") for m in p.get("models") or []]}, ensure_ascii=False))
+
+
+def cmd_import(pid, as_id, only):
+    ps = providers()
+    if pid not in ps:
+        sys.exit(f"FAIL unknown OpenClaw provider {pid!r}; run --list")
+    p = ps[pid]
+    if p.get("api") not in SUPPORTED_API:
+        sys.exit(f"FAIL provider api {p.get('api')!r} not supported by this importer; use pi /login instead")
+    target = as_id or pid
+    models = [{k: v for k, v in m.items() if k in MODEL_KEYS} for m in p.get("models") or []]
+    if only:
+        models = [m for m in models if m.get("id") in only]
+    if not models:
+        sys.exit("FAIL no models selected")
+
+    entry = {"baseUrl": p["baseUrl"], "api": p["api"], "models": models}
+    if p.get("compat"):
+        entry["compat"] = p["compat"]
+    if p.get("headers"):
+        entry["headers"] = p["headers"]
+
+    key = p.get("apiKey")
+    auth_written = False
+    if isinstance(key, str) and key.startswith("$"):
+        entry["apiKey"] = key  # env reference; Gateway env must provide it
+        key_mode = f"env {key}"
+    elif isinstance(key, dict):
+        sys.exit("FAIL provider uses an OpenClaw SecretRef; pi cannot resolve it. Use pi /login (method ③) "
+                 "or store the key for pi with: pi then /login")
+    elif isinstance(key, str) and key:
+        auth_path = os.path.join(PI_DIR, "auth.json")
+        auth = {}
+        if os.path.exists(auth_path):
+            with open(auth_path, encoding="utf-8") as f:
+                auth = json.load(f)
+        backup(auth_path)
+        auth[target] = {"type": "api_key", "key": key}
+        write_private_json(auth_path, auth)
+        auth_written = True
+        key_mode = "auth.json"
+    else:
+        entry["apiKey"] = "none"
+        key_mode = "none"
+
+    mpath = os.path.join(PI_DIR, "models.json")
+    mj = {"providers": {}}
+    if os.path.exists(mpath):
+        with open(mpath, encoding="utf-8") as f:
+            mj = json.load(f)
+    b = backup(mpath)
+    mj.setdefault("providers", {})[target] = entry
+    write_private_json(mpath, mj)
+    print(json.dumps({"result": "OK", "pi_provider": target, "models": [m["id"] for m in models],
+                      "key_storage": key_mode, "auth_written": auth_written, "models_json_backup": b}))
+
+
+def cmd_test(model):
+    r = subprocess.run(["pi", "-p", "--no-session", "-nc", "-ne", "-na", "--model", model, "Reply with exactly: OK"],
+                       capture_output=True, text=True, timeout=180)
+    ok = r.returncode == 0 and "OK" in r.stdout
+    err = "" if ok else (r.stderr.strip().splitlines() or ["no output"])[-1][:200]
+    print(json.dumps({"model": model, "result": "OK" if ok else "FAIL", "error": err}))
+    sys.exit(0 if ok else 1)
+
+
+ap = argparse.ArgumentParser(prog="mx-setup-pi-provider")
+ap.add_argument("--list", action="store_true")
+ap.add_argument("--from-openclaw")
+ap.add_argument("--as", dest="as_id")
+ap.add_argument("--models")
+ap.add_argument("--test")
+a = ap.parse_args()
+if a.list:
+    cmd_list()
+elif a.from_openclaw:
+    cmd_import(a.from_openclaw, a.as_id, set(a.models.split(",")) if a.models else None)
+elif a.test:
+    cmd_test(a.test)
+else:
+    ap.print_help()

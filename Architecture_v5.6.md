@@ -226,7 +226,7 @@ Researcher 可按需求与边界、技术方案与接口、风险与验收分工
   "schema_version": "1.0",
   "update_id": "<task-id>/DAG-UPDATE/<sequence>",
   "task_id": "<task-id>",
-  "triggered_by": {"subtask_id": "<research-node>", "assignment_id": "<assignment-id>", "result_digest": "<digest>"},
+  "triggered_by": {"subtask_id": "<research-node>", "assignment_id": "<assignment-id>", "status_file": "<worker-workspace>/status.json"},
   "created_at": "<timestamp>",
   "add_nodes": [], "update_nodes": [], "add_edges": [], "remove_edges": [], "cancel_nodes": [],
   "notes": "<reason>"
@@ -308,6 +308,8 @@ Worker 的详细状态文件使用以下最小结构：
 
 `failure_class = NONE` 仅用于成功回执。Main 据此路由，不统一 rematch。
 
+**信任优先与协议校验的边界**：协议层校验（身份、Assignment、status.json 可读性与 schema、范围）对每个通知都必须执行，成本低且不可跳过；“默认信任”只针对业务结果本身——Main 不重复执行 Worker 的工作或逐项复核产物内容，深度证据检查与独立 DBG/Judge 仅在用户要求、高风险或出现异常时触发。
+
 Main 拒绝 Task/Subtask/当前 Assignment 不匹配、status 文件身份不匹配、文件损坏/过期、枚举无效、产物不存在或越权的通知/状态。验证流程为：解析精简通知 → 身份/Assignment 核对 → 读取并校验 `status.json` → 重复/冲突/迟到判断 → 检查状态/证据/产物/范围 → Main 串行更新 `state.md` → 记录状态快照摘要 → 更新节点 → 重算 READY → 派发。若验证通过但能力证据不足以支持后续节点，Main 应 rematch 或降级，而不是默认继续使用同一模型。
 
 每个 Assignment 记录 `Result_Accepted` 与 `Result_Digest`：首次有效完成才接受；同 Assignment 已接受且 Digest 相同，记录 `Duplicate_Event_Ignored`，不写入、不解锁；Digest 不同标记 `RESULT_CONFLICT`，拒绝覆盖并保留冲突证据；旧 Attempt 迟到标记 `LATE_RESULT`，默认不写入、不改变节点，仅保留诊断摘要。
@@ -327,7 +329,7 @@ Main 拒绝 Task/Subtask/当前 Assignment 不匹配、status 文件身份不匹
 | `WORKDIR_ROUTING` | task_folder/工作目录路由错误 | 修正路由，重新绑定 |
 | `TOOL_OR_SESSION` | 工具/会话失败、Session 可见性问题 | 修正 Session/工具权限，重新派发 |
 | `BUDGET_EXCEEDED` | 超出预算/Token/调用上限 | 降级模型 / 缩 scope / `WAITING_USER` |
-| `RECEIPT_PROTOCOL` | 回执 schema/Digest/字段违规 | 拒绝回执，要求按 schema 重发 |
+| `RECEIPT_PROTOCOL` | 通知/status.json schema、身份或字段违规 | 拒绝回执，要求按 schema 重发 |
 | `SCOPE_VIOLATION` | 越权修改、超出授权范围 | 回滚越权改动，重发受限授权 |
 | `IMPLEMENTATION_DEFECT` | 确定性实现缺陷（编译/语法/产物损坏） | 返回 Executor 定向修复，不 rematch |
 
@@ -341,7 +343,7 @@ Main 拒绝 Task/Subtask/当前 Assignment 不匹配、status 文件身份不匹
 
 Debugger 仅在对应 Executor `PASS` 后启动；失败只重开受影响链路。Judge 仅在所有必要 Executor 与 Debugger 通过、Integration/Regression 通过或明确不需要、且无未解决失败/阻塞/冲突/熔断时启动。
 
-Judge 独立核验：交付与验收标准、必要测试、节点证据、Assignment/Session/Run/Digest、文件与安全边界、集成与回归、未解决风险。任一 CRITICAL 问题一票否决。裁决仅为 `PASS` 或 `REJECTED`；只有全部门控为真才能 `PASS`。
+Judge 独立核验：交付与验收标准、必要测试、节点证据、Assignment/Session/Run 绑定（以 Main 写入 state.md 的记录为准）、文件与安全边界、集成与回归、未解决风险。任一 CRITICAL 问题一票否决。裁决仅为 `PASS` 或 `REJECTED`；只有全部门控为真才能 `PASS`。
 
 ### 7. 自动归档 (Automatic Archiving)
 
@@ -396,7 +398,7 @@ MAM 写入或回读失败会阻止清空/重置状态；Main 先修复，无法�
 <project-root>/prompts/
 ```
 
-### 2. `state.md` 核心模版
+### 3. `state.md` 核心模版
 
 ```markdown
 # 📂 OpenClaw 任务总线 (State Center)
@@ -466,11 +468,11 @@ MAM 写入或回读失败会阻止清空/重置状态；Main 先修复，无法�
 - **Archive_Checksum**: `PENDING`
 ```
 
-###3. 动态模型分配协议 (Dynamic Model Allocation Protocol)
+### 4. 动态模型分配协议 (Dynamic Model Allocation Protocol)
 
-本节把“动态发现 → 画像 → 约束过滤 → 打分 → 绑定 → 验证 → 复配”拆成可落地步骤；它与第二章第 2 节的控制原则一致，但此处给出实现/配置/审计所需的细化协议。
+本节把“动态发现 → 画像 → 约束过滤 → 打分 → 绑定 → 验证 → 复配”拆成可落地步骤；它与第四章第 2 步的控制原则一致，但此处给出实现/配置/审计所需的细化协议。
 
-#### 3.1 输入、发现顺序与 allowlist 边界
+#### 4.1 输入、发现顺序与 allowlist 边界
 
 Main 先读取用户策略，再读取 OpenClaw 当前配置/allowlist，最后汇总可发现来源；发现顺序只影响证据优先级，不表示自动继承运行可用性。
 
@@ -482,7 +484,7 @@ Main 先读取用户策略，再读取 OpenClaw 当前配置/allowlist，最后�
 
 发现时必须保留 provenance：来源、时间、查询方式、证据等级、适用范围、失效条件。若 allowlist 为空，则可用集合由用户策略、配置约束与显式提供清单共同决定；若 allowlist 存在，则它优先于目录、探测和展示页。
 
-#### 3.2 可用性证据模型
+#### 4.2 可用性证据模型
 
 可用性不是单线认证链，而是并列证据维度；Main 不能把“目录看见”“有 ready-marker”误当成“已可运行”。推荐证据维度如下：
 
@@ -494,7 +496,7 @@ Main 先读取用户策略，再读取 OpenClaw 当前配置/allowlist，最后�
 
 这些证据可以并列存在；Main 在做分配时按 Assignment 要求判断“证据是否足够”，而不是默认按线性链自动升级。未知字段保持 `unknown`，不得猜测、补全或编造。
 
-#### 3.3 画像 Schema
+#### 4.3 画像 Schema
 
 每个候选模型都应形成归一化画像。建议最小字段如下，字段缺失时写 `unknown`：
 
@@ -555,7 +557,7 @@ Main 先读取用户策略，再读取 OpenClaw 当前配置/allowlist，最后�
 
 画像里的能力维度不要求每项都有明确数值，但必须可回读、可审计、可标注证据来源；高风险缺失项应直接标记 `unknown` 并触发保守分配或 probe。
 
-#### 3.4 角色先验与 per-Assignment 需求向量
+#### 4.4 角色先验与 per-Assignment 需求向量
 
 角色是先验，不是死绑定；真正分配时按 Assignment 重新计算需求向量。最少要包含：
 
@@ -581,7 +583,7 @@ Main 先读取用户策略，再读取 OpenClaw 当前配置/allowlist，最后�
 
 需求向量必须按 Assignment 构建，而不是按静态角色一次性固定。相同角色在不同 Assignment 上可以升降级；高能力/高价模型只应用于高杠杆、高难度或高失败成本节点，轻量模型优先覆盖研究、格式校验、回归和低风险执行。
 
-#### 3.5 硬约束与打分
+#### 4.5 硬约束与打分
 
 先硬过滤，再打分；任何硬约束不满足的候选直接淘汰。硬约束至少包括：
 
@@ -607,7 +609,7 @@ Main 先读取用户策略，再读取 OpenClaw 当前配置/allowlist，最后�
 
 `premium concurrency` 的含义是：高价/高杠杆模型的并发槽位要严格保留给确有必要的高难 Assignment，不能被低价值节点占满；预算不足时应先降级、缩 scope 或回退，而不是默认扩槽。
 
-#### 3.6 推荐工作流与伪代码
+#### 4.6 推荐工作流与伪代码
 
 ```text
 1) 读取用户策略、allowlist、固定/禁用模型、预算与隐私边界
@@ -659,7 +661,7 @@ for assignment in ready_assignments:
     record_allocation_audit(assignment, selected, demand)
 ```
 
-#### 3.7 通用分配与审计示例
+#### 4.7 通用分配与审计示例
 
 ```json
 {
@@ -693,7 +695,7 @@ for assignment in ready_assignments:
 
 审计记录至少要能回答：为什么选这个模型、为什么没选其他候选、预算如何计算、是否 probe、是否 runtime validated、何时需要 rematch。
 
-#### 3.8 配置、readback、probe、runtime acceptance 与 rematch 门禁
+#### 4.8 配置、readback、probe、runtime acceptance 与 rematch 门禁
 
 - **配置**：只写 OpenClaw 支持的字段，不引入未支持的顶层扩展；模型与 Agent 绑定必须可由当前 schema 表达。
 - **readback**：写入后必须回读配置，核对 allowlist、模型绑定、会话可见性、只读边界与调度权限是否与预期一致。
@@ -722,7 +724,7 @@ for assignment in ready_assignments:
 }
 ```
 
-### 4. `openclaw.json` 配置映射
+### 5. `openclaw.json` 配置映射
 
 以下仅为概念映射；真实字段以当前 OpenClaw schema 为准。不得因为示例文件存在就假定运行时已启用。
 
@@ -741,11 +743,11 @@ for assignment in ready_assignments:
 }
 ```
 
-配置必须同时设置 Main 的子 Agent allowlist、Session 可见性、必要调用权限和 Worker 对状态总线的只读边界，并通过第 8 步验收。
+配置必须同时设置 Main 的子 Agent allowlist、Session 可见性、必要调用权限和 Worker 对状态总线的只读边界，并通过第四章第 8 步验收。
 
-### 5. 提示词 (Prompt) 策略
+### 6. 提示词 (Prompt) 策略
 
-* **Main**：包含 MAM 读取、硬覆盖与完整评分、Researcher 数量、两层 DAG、all-RES barrier 与 Frozen Delivery Manifest、`DAG_Update`、Assignment、统一回执/Digest/`State_Patch` 验证、串行状态写入、去重冲突、隔离集成、两级重试、Failure Taxonomy、Judge/MAM/归档门禁。
+* **Main**：包含 MAM 读取、硬覆盖与完整评分、Researcher 数量、两层 DAG、all-RES barrier 与 Frozen Delivery Manifest、`DAG_Update`、Assignment、`WORKER_DONE` 通知与 `status.json` 读取/校验、`Result_Digest`（Main 生成）幂等判定、串行状态写入、去重冲突、隔离集成、两级重试、Failure Taxonomy、Judge/MAM/归档门禁。
 * **Worker**：只读 `state.md`，核对 Task/Subtask/Assignment/依赖/范围；不得物理写状态；仅原子维护自身 `status.json` 并返回精简 `WORKER_DONE` 通知。
 * **Claude Code / Codex**：仅当用户明确指定本轮或具体子任务时，通过用户本地 CLI 调用；不使用 ACP，不创建特殊 OpenClaw Agent ID。用户未指定时默认 `openclaw_native`。Main 先检查 PATH、启动、认证、工作目录/写入/命令权限与非交互支持，状态为 `AVAILABLE / NOT_INSTALLED / NOT_AUTHENTICATED / NOT_CONFIGURED / UNSUPPORTED_MODE / START_FAILED`。不可用时告知原因、不安装、不保存凭证、不伪装调用，默认回退原生 Executor 并记录；若用户禁止回退则暂停。CLI 仍遵循同一隔离、验收、回执与两级熔断规则，Evidence 记录版本、退出码、测试和 diff 摘要，不记录凭证。
 
@@ -803,20 +805,20 @@ MAM 不得包含完整聊天/状态副本、全量 DAG、调度与重试流水�
 
 ## 六、 V5.6 架构升级：Frozen Delivery Manifest 与 Delivery 运行时模型 (V5.6 Upgrade: Frozen Delivery Manifest & Delivery Runtime Model)
 
-> **版本标记**：本章为 V5.6 → V5.6 增量升级规范。所有 V5.6 条款（一至五章）继续有效；本章仅在其上新增/明确 Frozen Delivery Manifest、all-RES barrier、以及 Delivery 运行时“非嵌套机械 Main runner / 嵌套 Coordinator”两种互斥模型的职责、边界与协议。
+> **版本标记**：本章为 V5.5 → V5.6 增量升级规范。一至五章条款继续有效；本章仅在其上新增/明确 Frozen Delivery Manifest、all-RES barrier、以及 Delivery 运行时“非嵌套机械 Main runner / 嵌套 Coordinator”两种互斥模型的职责、边界与协议。
 
 ---
 
 ### 6.1 升级动因与核心目标 (Motivation & Goals)
 
-V5.6 中 Main 既是唯一状态写入者，又逐节点跟进 Delivery 阶段的调度，且旧式 Progressive Unlock 允许部分 RES 提前解锁 Delivery，导致 Main 上下文消耗过高、计划易漂移、调度细节与状态主权职责耦合。
+V5.5 中 Main 既是唯一状态写入者，又逐节点跟进 Delivery 阶段的调度，且旧式 Progressive Unlock 允许部分 RES 提前解锁 Delivery，导致 Main 上下文消耗过高、计划易漂移、调度细节与状态主权职责耦合。
 
 V5.6 目标：
 - **Main 保留状态主权**，并且在正常路径上**只记录、监控、机械派发（非嵌套）**，不逐节点重新设计 Delivery 计划。
 - 引入 **all-RES accepted 屏障** 与 **Frozen Delivery Manifest**：Main 在全部 RES accepted 后一次性编译并冻结 Delivery 计划（EXE 授权、DBG 映射、waves、Integration predicate、Judge gate），正常路径按 manifest 自动推进。
 - **诚实区分两种 Delivery 运行时模型**：默认 `non-nested mechanical Main runner`；仅当 Main 授权且运行时适配能力验证通过时，才可选 `nested Coordinator` 模式（有界委托波次派发、局部重试、产物汇总）。
 - 引入 **Failure Taxonomy**（八类 `failure_class` 与证据/动作映射），使 Main 按失败类别路由而非统一 rematch。
-- 保留 EXE 执行边界（仅施工和产物生成，不执行 verify）、MAM 读写门禁、两级熔断与 Judge 独立裁决等全部 V5.6 护栏。
+- 保留 EXE 执行边界（仅施工和产物生成，不执行 verify）、MAM 读写门禁、两级熔断与 Judge 独立裁决等全部 V5.5 护栏。
 
 ---
 
@@ -832,7 +834,7 @@ V5.6 中 Main 的专属职责精化为以下最小必要集，不得再扩展：
 | **Frozen Delivery Manifest 编译与冻结** | 全部 RES accepted 后一次性编译并冻结 Delivery 计划 |
 | **记录 / 监控 / 机械派发** | 正常路径按 manifest 自动推进，Main 仅记录、监控、机械派发真实非 Main Agent（非嵌套） |
 | **Judge 裁决写入** | 接受 Judge verdict，写入 `[4] Evaluation` |
-| **MAM 更新与归档** | 按 V5.6 第 7 步门禁，Judge PASS 后更新 MAM、归档、重置 |
+| **MAM 更新与归档** | 按第四章第 7 步门禁，Judge PASS 后更新 MAM、归档、重置 |
 | **异常与熔断处理** | 按 `failure_class` 路由，决定 rematch / 重试 / 退回 Researcher / `WAITING_USER` |
 
 **Main 在 Delivery 正常路径上不逐节点重新设计计划**；计划已在 Frozen Delivery Manifest 中冻结，Main 仅按 manifest 机械推进。Main 不得因存在 Coordinator 或委派而放弃状态主权。
@@ -865,7 +867,7 @@ V5.6 中 Main 的专属职责精化为以下最小必要集，不得再扩展：
 - **Delivery_Runtime_Model**: `nested`
 - **Granted_To**: `<coordinator-agent-id>`
 - **Granted_At**: `<timestamp>`
-- **Scope**: `Delivery DAG 运行时编排；EXE/DBG 节点波次派发；局部重试（上限 Attempt 3）；产物汇总与 Stage Package 生成`
+- **Scope**: `Delivery DAG 运行时编排；EXE/DBG 节点波次派发；局部重试（最多 3 次重试，上限 Attempt 4）；产物汇总与 Stage Package 生成`
 - **Forbidden**: `写入 <state-file>；修改 Research DAG 或 Frozen Delivery Manifest；扩展授权范围；替代 Judge 裁决；替代 Main 的 Package 接受；超出已授权文件范围`
 - **Revocation_Condition**: `熔断触发（Attempt 4 同根因失败）；Coordinator 越权行为；Main 显式撤销`
 - **Expires_On**: `Final Coordinator Package 被 Main 接受，或任务终止`
@@ -880,8 +882,8 @@ V5.6 中 Main 的专属职责精化为以下最小必要集，不得再扩展：
 **本节仅当 `Delivery_Runtime_Model = nested` 时适用。** Coordinator（可复用 Integration 角色实例担任）在 `Delegated_Runtime_Authority` 有效期内负责：
 
 1. **波次派发（Wave Dispatch）**：按 Delivery DAG 拓扑，将 READY EXE 节点同波次派发给对应 Executor Agent；依赖未满足的节点保持 `BLOCKED_BY_DEPENDENCY`。
-2. **局部重试仲裁（Local Retry Arbitration）**：在授权范围内对 FAIL 节点执行最多 Attempt 1→3 的重试；Attempt 4 同根因失败时停止，生成熔断事件并上报 Main，不得自行扩展重试次数。
-3. **产物汇总与冲突仲裁（Artifact Aggregation & Conflict Resolution）**：按 V5.6 第 4 步的 `Model_Capability_Order` 仲裁实现冲突；记录双方、模型等级、采用方案和理由。
+2. **局部重试仲裁（Local Retry Arbitration）**：在授权范围内对 FAIL 节点执行最多 3 次重试（Attempt 1→4）；Attempt 4 同根因失败时停止，生成熔断事件并上报 Main，不得自行扩展重试次数。
+3. **产物汇总与冲突仲裁（Artifact Aggregation & Conflict Resolution）**：按第四章第 4 步的 `Model_Capability_Order` 仲裁实现冲突；记录双方、模型等级、采用方案和理由。
 4. **Stage Package 生成（Stage Package Reporting）**：每个 Delivery 波次结束后生成 Stage Package，记录本波次产物路径、证据摘要、节点状态与局部重试记录。
 5. **Final Coordinator Package 生成**：全部 EXE/DBG/Integration/Regression 节点 PASS 后，汇总所有 Stage Package，生成 Final Coordinator Package 并提交 Main 接受。
 6. **Coordinator Ledger Artifact 维护**：全程维护一份不可变的调度台账（Ledger），记录每次波次派发、重试、产物汇总与冲突决策，供 Judge 和 Main 审计。
@@ -930,7 +932,7 @@ V5.6 中 Main 的专属职责精化为以下最小必要集，不得再扩展：
 - **Generated_At**: `<timestamp>`
 ```
 
-Main 在接受 Final Coordinator Package 时，按 V5.6 状态快照流程读取：产物存在、节点状态完整、无未解决熔断、Ledger 可读。验证通过后串行写入 `state.md` 对应章节，并解锁 Judge。
+Main 在接受 Final Coordinator Package 时，按第四章第 4 步的状态快照流程读取：产物存在、节点状态完整、无未解决熔断、Ledger 可读。验证通过后串行写入 `state.md` 对应章节，并解锁 Judge。
 
 ---
 
@@ -956,32 +958,35 @@ Ledger 只允许追加，不得覆盖历史记录。Judge 和 Main 在验收时�
 
 在 V5.6 中，Judge 在完成独立核验后，通过 **Judge Direct Verdict Channel** 直接向 Main 提交精简 `WORKER_DONE` 通知；详细裁决写入 Judge 自身 `status.json`，Main 读取后记录，不要求常规二次回执审计：
 
+Judge `status.json` 中的裁决部分示例（`coordinator_*` 与 `delegated_runtime_authority_ref` 字段仅在 `Delivery_Runtime_Model = nested` 时出现；non-nested 模式下省略，`coordinator_package_valid` 与 `ledger_auditable` 也随之省略）：
+
 ```json
 {
-  "coordinator_package_ref": "<final-coordinator-package-path>",
-  "coordinator_ledger_ref": "<ledger-path>",
-  "delegated_runtime_authority_ref": "<dra-record-ref>",
+  "delivery_runtime_model": "non-nested | nested",
+  "coordinator_package_ref": "<final-coordinator-package-path; nested only>",
+  "coordinator_ledger_ref": "<ledger-path; nested only>",
+  "delegated_runtime_authority_ref": "<dra-record-ref; nested only>",
   "verdict": "PASS | REJECTED",
   "critical_issues": [],
   "gate_checks": {
     "all_exe_dbg_pass": true,
     "integration_regression_pass": true,
     "no_unresolved_failures": true,
-    "coordinator_package_valid": true,
-    "ledger_auditable": true,
+    "coordinator_package_valid": "true (nested only)",
+    "ledger_auditable": "true (nested only)",
     "artifacts_exist": true,
     "security_boundary_intact": true
   }
 }
 ```
 
-Main 接受 Judge Direct Verdict 后，按 V5.6 第 6 步门禁写入 `[4] Evaluation`，并触发 MAM 更新与归档流程。
+Main 接受 Judge Direct Verdict 后，按第四章第 6 步门禁写入 `[4] Evaluation`，并触发 MAM 更新与归档流程。
 
-**Judge 核验范围在 V5.6 中扩展为包含：**
+**nested 模式下，Judge 核验范围扩展为包含：**
 - Final Coordinator Package 完整性与 Ready_For_Judge = TRUE
 - Coordinator Ledger Artifact 可读性与关键记录完整性
 - `Delegated_Runtime_Authority` 未被越权使用
-- 所有 V5.6 第 6 步的原有门控条件
+- 所有第四章第 6 步的原有门控条件
 
 ---
 
@@ -1006,16 +1011,16 @@ Main 不得在 Delivery 阶段重新设计计划——计划已在 Frozen Delive
 
 ---
 
-### 6.9 V5.6 护栏的继承与保留（两种模式通用）(Inherited Safeguards — both modes)
+### 6.9 V5.5 护栏的继承与保留（两种模式通用）(Inherited Safeguards — both modes)
 
-以下 V5.6 机制在 V5.6 中**完整保留**。若 `Delivery_Runtime_Model = nested`，则其中涉及 Coordinator 的约束适用于 Coordinator；若 non-nested，则相应职责由 Main 直接承担，但 EXE 边界、MAM 门禁、Judge 独立、并行隔离等护栏不变：
+以下 V5.5 机制在 V5.6 中**完整保留**。若 `Delivery_Runtime_Model = nested`，则其中涉及 Coordinator 的约束适用于 Coordinator；若 non-nested，则相应职责由 Main 直接承担，但 EXE 边界、MAM 门禁、Judge 独立、并行隔离等护栏不变：
 
-- **`<task_folder>` 定义与选择原则**（五章第 1 节）：Coordinator 不得修改 Task_Folder。
+- **`<task_folder>` 定义与选择原则**（第五章第 1 节）：Coordinator 不得修改 Task_Folder。
 - **EXE 执行边界**：EXE 节点不执行 verify、smoke、QA 或 acceptance；其 status.json 只记录施工摘要、产物索引和阻塞信息，任何验证均由 DBG/Regression/Judge 独立承担。
 - **MAM 读写门禁**：MAM 仍仅在 Judge PASS 后、由 Main 更新一次；Coordinator 不得触发 MAM 写入。
-- **两级熔断**：Coordinator 执行第一级（执行链重试 Attempt 1→3）；Attempt 4 同根因失败后上报 Main，由 Main 决定是否触发第二级（退回 Researcher）。Coordinator 不得自行启动第二级熔断。
+- **两级熔断**：Coordinator 执行第一级（最多 3 次执行链重试，Attempt 1→4）；Attempt 4 同根因失败后上报 Main，由 Main 决定是否触发第二级（退回 Researcher）。Coordinator 不得自行启动第二级熔断。
 - **Judge 独立裁决**：Coordinator 不得替代 Judge，不得在 Final Coordinator Package 中声称已完成裁决。
 - **Worker 只读 `state.md`**：Coordinator 同样只读 `state.md`，所有状态变更通过 `status.json` 与 `WORKER_DONE` 通知提交 Main。
 - **dag_update 幂等性**：Coordinator 如需建议 DAG 变更，须在 Stage Package 或 Final Package 中以 `dag_update` 字段提交 Main 决策，Main 串行应用后方生效；不得使用 `proposed_dag_updates` 或其他名称。
 - **并行 Executor 隔离**：并行 EXE 节点仍使用独立产物目录，Coordinator 不得打破隔离边界。
-- **配置后运行时验收**（五章第 8 节）：Coordinator 角色的引入不豁免运行时验收要求；Coordinator 本身的 Assignment 绑定、Session 可见性与授权范围须通过同等验收。
+- **配置后运行时验收**（第四章第 8 步）：Coordinator 角色的引入不豁免运行时验收要求；Coordinator 本身的 Assignment 绑定、Session 可见性与授权范围须通过同等验收。

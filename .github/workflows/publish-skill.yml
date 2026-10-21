@@ -1,0 +1,52 @@
+# Publish hybrid/ to ClawHub as the matrix-hybrid skill when a tag skill-v<x.y.z> is pushed.
+# Requires repository secret CLAWHUB_TOKEN (create it on clawhub.ai; `clawhub login --token ...`).
+name: publish-skill
+
+on:
+  push:
+    tags: ["skill-v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to publish (x.y.z)"
+        required: true
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Resolve version
+        id: v
+        run: |
+          if [ -n "${{ github.event.inputs.version }}" ]; then
+            echo "version=${{ github.event.inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${GITHUB_REF_NAME#skill-v}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Basic checks
+        run: |
+          test -f hybrid/SKILL.md
+          python3 -m py_compile hybrid/bin/mxlib.py
+          for f in hybrid/bin/mx-*; do head -1 "$f" | grep -q python && python3 -m py_compile "$f"; done
+          rm -rf hybrid/bin/__pycache__
+
+      - name: Publish to ClawHub
+        env:
+          CLAWHUB_TOKEN: ${{ secrets.CLAWHUB_TOKEN }}
+        run: |
+          npx -y clawhub --no-input login --token "$CLAWHUB_TOKEN"
+          npx -y clawhub --no-input skill publish ./hybrid \
+            --slug matrix-hybrid \
+            --version "${{ steps.v.outputs.version }}" \
+            --source-repo "${{ github.repository }}" \
+            --source-commit "${{ github.sha }}" \
+            --source-ref "${{ github.ref_name }}" \
+            --source-path hybrid \
+            --changelog "Release ${{ steps.v.outputs.version }} (${{ github.sha }})"

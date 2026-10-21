@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Install / remove / check the Matrix-Hybrid block in an agent's AGENTS.md.
+
+Usage: mx-agents-md install|remove|check [--agent main] [--workspace <dir>]
+
+The block (<skill>/agents-snippet.md, with __MX_SKILL__ / __MX_HOME__ resolved) is delimited by
+MATRIX-HYBRID:BEGIN/END markers, placed near the top of AGENTS.md (after the first
+H1 heading, if any) so it survives bootstrap truncation. Idempotent; backs up the
+file before any change.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True  # never write __pycache__ into the skill folder
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from mxlib import MX_HOME, MX_SKILL  # noqa: E402
+
+BEGIN = "<!-- MATRIX-HYBRID:BEGIN"
+END = "<!-- MATRIX-HYBRID:END -->"
+BLOCK_RE = re.compile(re.escape(BEGIN) + r".*?" + re.escape(END) + r"\n?", re.S)
+
+
+def workspace_of(agent):
+    r = subprocess.run(["openclaw", "config", "get", f"agents.entries.{agent}.workspace"],
+                       capture_output=True, text=True, timeout=60)
+    ws = (r.stdout or "").strip().splitlines()
+    ws = ws[-1].strip().strip('"') if ws else ""
+    if r.returncode == 0 and ws and not ws.startswith("{"):
+        return os.path.expanduser(ws)
+    # default workspace of the default agent
+    state = os.environ.get("OPENCLAW_STATE_DIR") or os.path.expanduser("~/.openclaw")
+    return os.path.join(state, "workspace" if agent == "main" else f"workspace-{agent}")
+
+
+def block():
+    src = os.path.join(MX_SKILL, "agents-snippet.md")
+    text = open(src, encoding="utf-8").read().replace("__MX_SKILL__", MX_SKILL).replace("__MX_HOME__", MX_HOME)
+    return text if text.endswith("\n") else text + "\n"
+
+
+def backup(path):
+    """One backup per file, fixed name <file>.bak-mx; keeps the first (pre-Matrix) version."""
+    if not os.path.exists(path):
+        return None
+    b = f"{path}.bak-mx"
+    if not os.path.exists(b):
+        shutil.copy2(path, b)
+    return b
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="mx-agents-md")
+    ap.add_argument("action", choices=["install", "remove", "check"])
+    ap.add_argument("--agent", default="main")
+    ap.add_argument("--workspace")
+    a = ap.parse_args()
+    ws = a.workspace or workspace_of(a.agent)
+    path = os.path.join(ws, "AGENTS.md")
+    cur = open(path, encoding="utf-8").read() if os.path.exists(path) else ""
+    has = bool(BLOCK_RE.search(cur))
+
+    if a.action == "check":
+        ok = has and BLOCK_RE.search(cur).group(0).rstrip("\n") == block().rstrip("\n")
+        pos = cur.find(BEGIN)
+        print(json.dumps({"file": path, "installed": has, "up_to_date": ok,
+                          "offset": pos, "size": len(cur)}))
+        sys.exit(0 if ok else 1)
+
+    if a.action == "remove":
+        if not has:
+            print(json.dumps({"file": path, "changed": False}))
+            return
+        b = backup(path)
+        open(path, "w", encoding="utf-8").write(re.sub(BLOCK_RE.pattern + r"\n?", "", cur, flags=re.S))
+        print(json.dumps({"file": path, "changed": True, "backup": b}))
+        return
+
+    new_block = block()
+    if has:
+        new = BLOCK_RE.sub(lambda _m: new_block, cur, count=1)
+    else:
+        m = re.match(r"(# [^\n]*\n(?:\s*\n)?)", cur)
+        head, rest = (m.group(1), cur[m.end():]) if m else ("", cur)
+        new = head + new_block + ("\n" if rest and not rest.startswith("\n") else "") + rest
+    if new == cur:
+        print(json.dumps({"file": path, "changed": False}))
+        return
+    os.makedirs(ws, exist_ok=True)
+    b = backup(path)
+    tmp = path + ".mx-tmp"
+    open(tmp, "w", encoding="utf-8").write(new)
+    os.replace(tmp, path)
+    print(json.dumps({"file": path, "changed": True, "backup": b}))
+
+
+if __name__ == "__main__":
+    main()

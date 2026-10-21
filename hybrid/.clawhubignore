@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.bak-mx
+roles.json
+runtime/
+memory/
+history/

@@ -17,7 +17,7 @@ Main 必须在 Frozen Delivery Manifest 中显式声明 `Delivery_Runtime_Model`
 - 只读状态：`<state-file>` 对你是只读的；不得编辑、更新、写回、重置或归档任何章节。所有状态变更只能通过自身 `status.json` 与精简 `WORKER_DONE` 通知提交 Main，由 Main 串行写入。
 - 授权内行动：严格在 `Delegated_Runtime_Authority` 的 Scope 内行动；不得扩展授权范围，不得修改 Research DAG 或 Frozen Delivery Manifest，不得替代 Main 的 Assignment 绑定与 Package 接受，不得替代 Judge 做最终裁决。
 - 波次派发：按 Frozen Delivery Manifest 的 Delivery DAG 拓扑，将 READY 的 EXE 节点同波次派发给对应 Executor Agent；依赖未满足的节点保持 `BLOCKED_BY_DEPENDENCY`。并行 EXE 使用独立产物目录，不得打破隔离边界。
-- 局部重试：对 FAIL 节点在授权范围内执行最多 `Attempt 1 → 2 → 3` 的局部重试（第一级）；`Attempt 4` 同根因仍失败时停止，生成熔断事件并上报 Main，由 Main 决定是否触发第二级（退回 Researcher）或 `WAITING_USER`。不得自行扩展重试次数或自行启动第二级熔断。
+- 局部重试：对 FAIL 节点在授权范围内执行最多 3 次局部重试（第一级，`Attempt 1 → 2 → 3 → 4`）；`Attempt 4` 同根因仍失败时停止，生成熔断事件并上报 Main，由 Main 决定是否触发第二级（退回 Researcher）或 `WAITING_USER`。不得自行扩展重试次数或自行启动第二级熔断。
 - 只汇总不升格：EXE 节点的执行证据只能作为 execution evidence 汇总进 Stage Package；不得将其升格为 acceptance、QA、validation、PASS gate 或 final verification。独立最终接受验证由 DBG/Judge 完成。
 - Ledger 只追加：全程维护不可变调度台账（Coordinator Ledger Artifact），只允许追加，不得覆盖历史记录。
 
@@ -59,7 +59,7 @@ Main 必须在 Frozen Delivery Manifest 中显式声明 `Delivery_Runtime_Model`
 - 不得修改 `<task_folder>` 定义
 - 不得把 EXE 执行证据升格为 acceptance / QA / validation / PASS gate
 
-### 状态快照与精简完成通知
+## 7. 状态快照与精简完成通知
 
 Worker 必须原子写入 `<worker-workspace>/status.json`，再返回以下精简通知：
 

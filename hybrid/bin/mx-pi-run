@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""Matrix-Hybrid pi launcher (Architecture_hybrid.md §6.1, §6.1.1, §6.7).
+
+Usage:
+  mx-pi-run <node-id> <role> <attempt>
+            [--cwd DIR] [--worktree] [--model ID] [--timeout SEC] [--web] [--no-view]
+
+The current task (id + task_folder) comes from <mx-home>/runtime/task.json (see `mx-task new`).
+Reads   <mx-home>/runtime/nodes/<node-id>/task.md
+Writes  run.jsonl / run.err / status.json in the node dir -- one copy each, overwritten by every
+        attempt (no per-attempt files, no pi session files: pi runs with --no-session)
+Prints  one final line:  MX_DONE <task-id> <node-id> <attempt> <status> <failure_class>
+Exit 0 whenever a valid status.json exists afterwards (Main reads status, not exit code).
+"""
+import argparse
+import fcntl
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import time
+
+sys.dont_write_bytecode = True  # never write __pycache__ into the skill folder
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import mxlib  # noqa: E402
+
+ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+PANES_PER_WINDOW = 8
+
+
+def parse():
+    ap = argparse.ArgumentParser(prog="mx-pi-run")
+    ap.add_argument("node_id")
+    ap.add_argument("role")
+    ap.add_argument("attempt", type=int)
+    ap.add_argument("--cwd")
+    ap.add_argument("--worktree", action="store_true")
+    ap.add_argument("--model")
+    ap.add_argument("--timeout", type=int)
+    ap.add_argument("--web", action="store_true", help="grant web access to a non-web role")
+    ap.add_argument("--no-view", action="store_true")
+    return ap.parse_args()
+
+
+def acquire_slot(max_concurrent):
+    """Block until one of N slot locks is free. Returns the open fd (held for process lifetime)."""
+    lockdir = mxlib.LOCKS
+    os.makedirs(lockdir, exist_ok=True)
+    waited = False
+    while True:
+        for i in range(max_concurrent):
+            fd = os.open(os.path.join(lockdir, f"slot{i}.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                os.close(fd)
+        if not waited:
+            print(f"mx-pi-run: waiting for a free slot (max_concurrent={max_concurrent})", file=sys.stderr)
+            waited = True
+        time.sleep(2)
+
+
+def allowed_scope(task_md):
+    m = re.search(r"(?mi)^Allowed scope:\s*(.+)$", task_md)
+    return m.group(1).strip() if m else ""
+
+
+def setup_worktree(task_folder, nd, node_id):
+    wt = os.path.join(nd, "worktree")
+    if os.path.isdir(wt):
+        return wt
+    branch = f"mx/{node_id}"
+    r = subprocess.run(["git", "-C", task_folder, "worktree", "add", "-B", branch, wt],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"git worktree add failed: {r.stderr.strip()}")
+    return wt
+
+
+def tmux(*args, check=False):
+    return subprocess.run(["tmux", *args], capture_output=True, text=True, check=check)
+
+
+def view_open(session, title, shell_cmd, popup_cmd):
+    """Run shell_cmd in a new pane of tmux session; returns True if a pane was opened."""
+    if subprocess.run(["sh", "-c", "command -v tmux"], capture_output=True).returncode != 0:
+        return False
+    new_session = tmux("has-session", "-t", session).returncode != 0
+    if new_session:
+        r = tmux("new-session", "-d", "-s", session, "-x", "200", "-y", "50", "-n", "wave", shell_cmd)
+        if r.returncode != 0:
+            return False
+        tmux("set", "-t", session, "remain-on-exit", "on")
+        tmux("set", "-t", session, "pane-border-status", "top")
+        tmux("set", "-t", session, "status-right", f" {session} ")
+        target = f"{session}:"
+    else:
+        # Reuse space: drop the finished pane of the same node (re-run) and, if the window is
+        # full, the oldest finished panes. Panes never accumulate beyond one window of 8.
+        def listing():
+            out = tmux("list-panes", "-s", "-t", session, "-F", "#{pane_id}\t#{pane_dead}\t#{pane_title}").stdout
+            return [(r.split("\t") + ["", ""])[:3] for r in out.splitlines() if r]
+        node = title.split(" ")[0]
+        for pid, dead, t in listing():
+            if dead == "1" and t.split(" ")[0] == node:
+                tmux("kill-pane", "-t", pid)
+        rows = listing()
+        total = len(rows)
+        for pid, dead, _t in rows:
+            if total < PANES_PER_WINDOW:
+                break
+            if dead == "1":
+                tmux("kill-pane", "-t", pid)
+                total -= 1
+        if tmux("has-session", "-t", session).returncode != 0:
+            return view_open(session, title, shell_cmd, None)
+        panes = tmux("list-panes", "-t", f"{session}:", "-F", "#{pane_id}").stdout.split()
+        if len(panes) >= PANES_PER_WINDOW:
+            r = tmux("new-window", "-t", f"{session}:", "-n", "wave", shell_cmd)
+        else:
+            r = tmux("split-window", "-t", f"{session}:", shell_cmd)
+        if r.returncode != 0:
+            return False
+        target = f"{session}:"
+    tmux("select-pane", "-t", target, "-T", title)
+    tmux("select-layout", "-t", target, "tiled")
+    if new_session and popup_cmd:
+        try:
+            subprocess.Popen(["sh", "-c", popup_cmd.replace("{session}", shlex.quote(session))],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        except Exception:
+            pass
+    return True
+
+
+def main():
+    a = parse()
+    if not ID_RE.match(a.node_id):
+        mxlib.die(f"invalid node-id: {a.node_id!r}")
+    task = mxlib.current_task()
+    if not task:
+        mxlib.die(f"no current task: run `mx-task new <task-id> <task_folder>` first ({mxlib.RUNTIME})")
+    a.task_id = task["task_id"]
+    cfg = mxlib.load_roles()
+    roles = cfg.get("roles", {})
+    if a.role not in roles:
+        mxlib.die(f"unknown role {a.role!r}; known: {', '.join(roles)}")
+    rc = roles[a.role]
+
+    task_folder = task["task_folder"]
+    nd = mxlib.node_dir(a.node_id)
+    task_path = os.path.join(nd, "task.md")
+    if not os.path.isfile(task_path):
+        mxlib.die(f"task.md not found: {task_path}")
+    with open(task_path, encoding="utf-8") as f:
+        task_md = f.read()
+    status_path = os.path.join(nd, "status.json")
+    jsonl = os.path.join(nd, "run.jsonl")
+    errf = os.path.join(nd, "run.err")
+    rcfile = os.path.join(nd, ".rc")
+    # one copy of everything: the new attempt replaces the previous attempt's outputs
+    for f in (status_path, jsonl, errf, rcfile, os.path.join(nd, "report.md")):
+        if os.path.exists(f):
+            os.remove(f)
+
+    def finish(status, fclass):
+        print(f"MX_DONE {a.task_id} {a.node_id} {a.attempt} {status} {fclass}", flush=True)
+        sys.exit(0)
+
+    try:
+        workdir = setup_worktree(task_folder, nd, a.node_id) if a.worktree \
+            else os.path.realpath(a.cwd or task_folder)
+    except RuntimeError as ex:
+        mxlib.synth_status(status_path, a.task_id, a.node_id, a.attempt, a.role, "TOOL_OR_ENV", str(ex))
+        finish("FAIL", "TOOL_OR_ENV")
+
+    timeout = a.timeout or int(rc.get("timeout", 1200))
+    model = a.model or rc.get("model")
+    web = bool(rc.get("web")) or a.web
+    prompts = [os.path.join(mxlib.MX_SKILL, "prompts/pi/_common.md"), os.path.join(mxlib.MX_SKILL, rc["prompt"])]
+    if web:
+        prompts.append(os.path.join(mxlib.MX_SKILL, "prompts/pi/_web.md"))
+    guard = os.path.join(mxlib.MX_SKILL, "matrix-guard.ts")
+
+    cmd = ["pi", "-p", "--mode", "json", "--no-session", "-nc", "-ne", "-na", "--tools", rc["tools"]]
+    if model:
+        cmd += ["--model", model]
+    for p in prompts:
+        cmd += ["--append-system-prompt", p]
+    if os.path.isfile(guard):
+        cmd += ["-e", guard]
+    cmd.append(task_md)
+
+    env = dict(os.environ)
+    env.update({
+        "MX_HOME": mxlib.MX_HOME, "MX_SKILL": mxlib.MX_SKILL, "MX_ROLE": a.role, "MX_TASK": a.task_id, "MX_NODE": a.node_id,
+        "MX_ATTEMPT": str(a.attempt), "MX_NODE_DIR": nd, "MX_TASK_FOLDER": task_folder,
+        "MX_RUNTIME": mxlib.RUNTIME, "MX_MEMORY": mxlib.MEMORY,
+        "MX_ALLOWED": allowed_scope(task_md), "MX_WEB": "1" if web else "0",
+        "PATH": os.path.join(mxlib.MX_SKILL, "bin") + os.pathsep + env.get("PATH", ""),
+    })
+
+    slot = acquire_slot(int(cfg.get("max_concurrent", 8)))  # noqa: F841  (held until exit)
+    os.makedirs(nd, exist_ok=True)
+    started = time.time()
+
+    view = cfg.get("view", "off") == "tmux" and not a.no_view
+    timed_out = False
+    exit_code = None
+    if view:
+        session = mxlib.VIEW_SESSION
+        envs = " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items() if k.startswith("MX_") or k == "PATH")
+        pane = (
+            f"cd {shlex.quote(workdir)} && env {envs} timeout -k 15 {timeout} {shlex.join(cmd)} 2>{shlex.quote(errf)}"
+            f" | tee {shlex.quote(jsonl)} | {shlex.quote(os.path.join(mxlib.MX_SKILL, 'bin/mx-view-render'))}"
+            f" {shlex.quote(a.node_id)} {shlex.quote(a.role)};"
+            f" echo ${{PIPESTATUS[0]}} > {shlex.quote(rcfile)}"
+        )
+        pane = f"bash -c {shlex.quote(pane)}"
+        popup = cfg.get("view_popup_cmd") if cfg.get("view_popup") else None
+        if view_open(session, f"{a.node_id} · {a.role} · a{a.attempt}", pane, popup):
+            # The pane writes its exit code to rcfile when done; poll it (robust even if the
+            # wait-for signal is missed or the tmux server restarts).
+            deadline = started + timeout + 60
+            while time.time() < deadline and not os.path.exists(rcfile):
+                if tmux("has-session", "-t", session).returncode != 0:
+                    break
+                time.sleep(1)
+            try:
+                exit_code = int(open(rcfile).read().strip())
+                os.remove(rcfile)
+            except Exception:
+                exit_code = None
+        else:
+            view = False
+    if not view:
+        with open(jsonl, "wb") as out, open(errf, "wb") as err:
+            p = subprocess.Popen(cmd, cwd=workdir, env=env, stdout=out, stderr=err, start_new_session=True)
+            try:
+                exit_code = p.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                os.killpg(p.pid, signal.SIGTERM)
+                try:
+                    p.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    os.killpg(p.pid, signal.SIGKILL)
+                    p.wait()
+                exit_code = 124
+    if exit_code in (124, 137) or (exit_code is None and time.time() - started >= timeout):
+        timed_out = True
+
+    st = mxlib.read_json(status_path)
+    if mxlib.valid_status(st, a.task_id, a.node_id, a.attempt):
+        finish(st["status"], st.get("failure_class", "NONE"))
+    if timed_out:
+        fc, msg = "CONTEXT_OR_TIMEOUT", f"pi worker exceeded {timeout}s and was terminated"
+    elif not os.path.exists(jsonl) or os.path.getsize(jsonl) == 0:
+        tail = open(errf, errors="replace").read()[-400:] if os.path.exists(errf) else ""
+        fc, msg = "PROVIDER_RUNTIME", f"pi exited ({exit_code}) without output. {tail.strip()}"
+    elif st is not None:
+        fc, msg = "RECEIPT_PROTOCOL", "status.json present but identity/fields invalid"
+    else:
+        fc, msg = "RECEIPT_PROTOCOL", f"pi exited ({exit_code}) without writing status.json"
+    mxlib.synth_status(status_path, a.task_id, a.node_id, a.attempt, a.role, fc, msg)
+    finish("FAIL", fc)
+
+
+if __name__ == "__main__":
+    main()
