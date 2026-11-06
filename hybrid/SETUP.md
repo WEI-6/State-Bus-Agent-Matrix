@@ -234,6 +234,10 @@ Matrix 任务中禁止原生派发由 Skill 第 0 节规定，这是协议层面
 
 不改动用户 exec 策略中与 Matrix 无关的部分。
 
+**S8.3a Main 的上下文预算**
+
+Main 在每个 worker 结束时都会被唤醒一次；上下文越大，每次唤醒越慢（实测：65 万 token 时每次调用 8–25 秒，一个简单任务的交接就累计了约 15 分钟）。检查 `main` 主模型的 `contextTokens`（`openclaw config get agents.defaults.model.primary`，再看 `models.providers.<provider>.models[].contextTokens`）：大于 200000 时向用户说明原因，经同意后改为 `200000`（`contextWindow` 不变），让 OpenClaw 在长会话中自动压缩。先备份 `openclaw.json`，改后执行 `openclaw config validate`。同时建议用户开始 Matrix 任务前用 `/new` 开新会话。
+
 **S8.4 Gateway 服务环境**
 
 在 Gateway 服务（systemd 用户单元的 drop-in，或 launchd plist）中补充：

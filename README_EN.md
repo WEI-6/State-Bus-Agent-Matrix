@@ -48,7 +48,7 @@ Pool concurrency limits: Researcher max 3; Executor max 3; Debugger max 3; only 
 
 ## ⚡ Recommended: Matrix-Hybrid (OpenClaw orchestrates, pi executes)
 
-OpenClaw handles the user conversation, requirement clarification, planning, decisions and long-term memory; **every subtask (research, review, environment probing, execution, QA, judging) runs in parallel pi processes**, viewable live in a single tmux window.
+OpenClaw handles the user conversation, requirement clarification, planning and **task decomposition**, decisions and long-term memory; **every subtask (research, review, environment probing, execution, QA, judging) runs in parallel pi processes**, viewable live in a single tmux window. Main writes each subtask a detailed, self-contained work order (`task.md`); `state.md` is the shared blackboard holding only the summary, flow and progress. pi workers just execute their work order and, of the Matrix files, may only read `state.md`.
 
 Matrix-Hybrid is an OpenClaw skill (source: `hybrid/` in this repository). Install it either way:
 

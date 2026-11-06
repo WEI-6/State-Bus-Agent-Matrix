@@ -6,7 +6,8 @@ Usage:
             [--cwd DIR] [--worktree] [--model ID] [--timeout SEC] [--web] [--no-view]
 
 The current task (id + task_folder) comes from <mx-home>/runtime/task.json (see `mx-task new`).
-Reads   <mx-home>/runtime/nodes/<node-id>/task.md
+Reads   <mx-home>/runtime/nodes/<node-id>/task.md  (Main's work order; needs Goal: and Acceptance:,
+        its `Inputs:` paths become MX_INPUTS = the only extra Matrix paths the guard lets the worker read)
 Writes  run.jsonl / run.err / status.json in the node dir -- one copy each, overwritten by every
         attempt (no per-attempt files, no pi session files: pi runs with --no-session)
 Prints  one final line:  MX_DONE <task-id> <node-id> <attempt> <status> <failure_class>
@@ -66,6 +67,34 @@ def acquire_slot(max_concurrent):
 def allowed_scope(task_md):
     m = re.search(r"(?mi)^Allowed scope:\s*(.+)$", task_md)
     return m.group(1).strip() if m else ""
+
+
+FIELD_RE = re.compile(r"^[A-Z][A-Za-z ]{1,20}:")
+
+
+def input_paths(task_md):
+    """Paths listed under `Inputs:` (inline and/or `- <path> — why` lines until the next field)."""
+    lines = task_md.splitlines()
+    out, on = [], False
+    for ln in lines:
+        if re.match(r"(?i)^Inputs:", ln):
+            on = True
+            rest = ln.split(":", 1)[1]
+        elif on and FIELD_RE.match(ln):
+            break
+        elif on:
+            rest = ln
+        else:
+            continue
+        for item in re.split(r"[,;]", rest) if not rest.lstrip().startswith("-") else [rest]:
+            tok = item.strip().lstrip("-* ").strip("`").split()
+            if tok and (tok[0].startswith("/") or tok[0].startswith("~")):
+                out.append(os.path.expanduser(tok[0].strip("`").rstrip(",.;")))
+    return out
+
+
+def missing_fields(task_md):
+    return [f for f in ("Goal", "Acceptance") if not re.search(rf"(?mi)^{f}:\s*\S", task_md)]
 
 
 def setup_worktree(task_folder, nd, node_id):
@@ -136,6 +165,94 @@ def view_open(session, title, shell_cmd, popup_cmd):
     return True
 
 
+RECOVERY_NOTE = (
+    "[MX-RECOVERY] An earlier run of this node was interrupted or failed. Before doing anything, check what it\n"
+    "already did: your node directory, `git status` / `git log -5` in workdir, and any file in Allowed scope.\n"
+    "Continue from there; do not repeat an outside action (push, publish, send, install, migration) that\n"
+    "already took effect, and do not duplicate files it already wrote.\n")
+
+# Passing failures of the model provider or the network: HTTP 408/429/5xx, refused/reset/timed-out connections.
+TRANSIENT_RE = re.compile(
+    r"(?i)\b(?:status|code|http|error)[ :=\"']*(?:408|429|500|502|503|504|529)\b"
+    r"|rate.?limit|overloaded|too many requests|service unavailable|bad gateway|gateway time-?out"
+    r"|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|socket hang up|fetch failed"
+    r"|connection (?:reset|refused|closed|timed out)|network error")
+
+
+def _tail(path, n):
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - n))
+            return f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def transient_reason(jsonl, errf):
+    """The matching text, or '' -- looks only at pi's stderr and the last event of its JSON stream."""
+    last = _tail(jsonl, 4000).strip().splitlines()[-1:] or [""]
+    for text in (_tail(errf, 2000), last[0]):
+        m = TRANSIENT_RE.search(text)
+        if m:
+            return m.group(0).strip()
+    return ""
+
+
+def transient_failure(exit_code, status_path, a, jsonl, errf):
+    """pi failed (non-zero exit) on a provider/network error and left no valid receipt."""
+    if exit_code in (None, 0):
+        return False
+    if mxlib.valid_status(mxlib.read_json(status_path), a.task_id, a.node_id, a.attempt):
+        return False
+    return bool(transient_reason(jsonl, errf))
+
+
+def run_once(cmd, env, workdir, nd, a, cfg, view, timeout, jsonl, errf, rcfile):
+    """Run pi once (tmux pane or plain subprocess). Returns (exit_code, view_still_on)."""
+    exit_code = None
+    started = time.time()
+    if view:
+        session = mxlib.VIEW_SESSION
+        envs = " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items() if k.startswith("MX_") or k == "PATH")
+        pane = (
+            f"cd {shlex.quote(workdir)} && env {envs} timeout -k 15 {timeout} {shlex.join(cmd)} 2>{shlex.quote(errf)}"
+            f" | tee {shlex.quote(jsonl)} | {shlex.quote(os.path.join(mxlib.MX_SKILL, 'bin/mx-view-render'))}"
+            f" {shlex.quote(a.node_id)} {shlex.quote(a.role)};"
+            f" echo ${{PIPESTATUS[0]}} > {shlex.quote(rcfile)}"
+        )
+        pane = f"bash -c {shlex.quote(pane)}"
+        popup = cfg.get("view_popup_cmd") if cfg.get("view_popup") else None
+        if view_open(session, f"{a.node_id} · {a.role} · a{a.attempt}", pane, popup):
+            # The pane writes its exit code to rcfile when done; poll it (robust even if the
+            # wait-for signal is missed or the tmux server restarts).
+            deadline = started + timeout + 60
+            while time.time() < deadline and not os.path.exists(rcfile):
+                if tmux("has-session", "-t", session).returncode != 0:
+                    break
+                time.sleep(1)
+            try:
+                exit_code = int(open(rcfile).read().strip())
+                os.remove(rcfile)
+            except Exception:
+                exit_code = None
+            return exit_code, True
+        view = False
+    with open(jsonl, "wb") as out, open(errf, "wb") as err:
+        p = subprocess.Popen(cmd, cwd=workdir, env=env, stdout=out, stderr=err, start_new_session=True)
+        try:
+            exit_code = p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGTERM)
+            try:
+                p.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                os.killpg(p.pid, signal.SIGKILL)
+                p.wait()
+            exit_code = 124
+    return exit_code, view
+
+
 def main():
     a = parse()
     if not ID_RE.match(a.node_id):
@@ -157,16 +274,27 @@ def main():
         mxlib.die(f"task.md not found: {task_path}")
     with open(task_path, encoding="utf-8") as f:
         task_md = f.read()
+    missing = missing_fields(task_md)
+    if missing:
+        mxlib.die(f"task.md is not a complete work order (missing: {', '.join(missing)}): {task_path}")
     status_path = os.path.join(nd, "status.json")
     jsonl = os.path.join(nd, "run.jsonl")
     errf = os.path.join(nd, "run.err")
     rcfile = os.path.join(nd, ".rc")
     # one copy of everything: the new attempt replaces the previous attempt's outputs
-    for f in (status_path, jsonl, errf, rcfile, os.path.join(nd, "report.md")):
+    for f in (status_path, jsonl, errf, rcfile, os.path.join(nd, "report.md"), os.path.join(nd, ".status.tmp"),
+              os.path.join(nd, "retries.log")):
         if os.path.exists(f):
             os.remove(f)
 
+    tries = 1
+
     def finish(status, fclass):
+        if tries > 1:
+            st_ = mxlib.read_json(status_path)
+            if isinstance(st_, dict):
+                st_["launcher_retries"] = tries - 1
+                mxlib.atomic_write_json(status_path, st_)
         print(f"MX_DONE {a.task_id} {a.node_id} {a.attempt} {status} {fclass}", flush=True)
         sys.exit(0)
 
@@ -192,74 +320,82 @@ def main():
         cmd += ["--append-system-prompt", p]
     if os.path.isfile(guard):
         cmd += ["-e", guard]
-    cmd.append(task_md)
+
+    def header_for(try_no):
+        h = (f"[MX-CONTEXT] task={a.task_id} node={a.node_id} attempt={a.attempt} role={a.role}\n"
+             f"node_dir={nd}\nproject={task_folder}\nworkdir={workdir}\n"
+             f"state={os.path.join(mxlib.RUNTIME, 'state.md')} (shared blackboard, read-only)\n")
+        if a.attempt > 1 or try_no > 1:
+            h += RECOVERY_NOTE
+        return h + "\n"
 
     env = dict(os.environ)
     env.update({
         "MX_HOME": mxlib.MX_HOME, "MX_SKILL": mxlib.MX_SKILL, "MX_ROLE": a.role, "MX_TASK": a.task_id, "MX_NODE": a.node_id,
         "MX_ATTEMPT": str(a.attempt), "MX_NODE_DIR": nd, "MX_TASK_FOLDER": task_folder,
         "MX_RUNTIME": mxlib.RUNTIME, "MX_MEMORY": mxlib.MEMORY,
-        "MX_ALLOWED": allowed_scope(task_md), "MX_WEB": "1" if web else "0",
+        "MX_ALLOWED": allowed_scope(task_md), "MX_INPUTS": ":".join(input_paths(task_md)),
+        "MX_WEB": "1" if web else "0", "MX_BASH_TIMEOUT": str(int(cfg.get("bash_timeout", 300))),
         "PATH": os.path.join(mxlib.MX_SKILL, "bin") + os.pathsep + env.get("PATH", ""),
     })
 
     slot = acquire_slot(int(cfg.get("max_concurrent", 8)))  # noqa: F841  (held until exit)
     os.makedirs(nd, exist_ok=True)
     started = time.time()
-
+    deadline = started + timeout          # one budget for all tries, so Main's exec timeout still holds
+    retries = max(0, int(cfg.get("provider_retries", 3)))
     view = cfg.get("view", "off") == "tmux" and not a.no_view
     timed_out = False
     exit_code = None
-    if view:
-        session = mxlib.VIEW_SESSION
-        envs = " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items() if k.startswith("MX_") or k == "PATH")
-        pane = (
-            f"cd {shlex.quote(workdir)} && env {envs} timeout -k 15 {timeout} {shlex.join(cmd)} 2>{shlex.quote(errf)}"
-            f" | tee {shlex.quote(jsonl)} | {shlex.quote(os.path.join(mxlib.MX_SKILL, 'bin/mx-view-render'))}"
-            f" {shlex.quote(a.node_id)} {shlex.quote(a.role)};"
-            f" echo ${{PIPESTATUS[0]}} > {shlex.quote(rcfile)}"
-        )
-        pane = f"bash -c {shlex.quote(pane)}"
-        popup = cfg.get("view_popup_cmd") if cfg.get("view_popup") else None
-        if view_open(session, f"{a.node_id} · {a.role} · a{a.attempt}", pane, popup):
-            # The pane writes its exit code to rcfile when done; poll it (robust even if the
-            # wait-for signal is missed or the tmux server restarts).
-            deadline = started + timeout + 60
-            while time.time() < deadline and not os.path.exists(rcfile):
-                if tmux("has-session", "-t", session).returncode != 0:
-                    break
-                time.sleep(1)
-            try:
-                exit_code = int(open(rcfile).read().strip())
-                os.remove(rcfile)
-            except Exception:
-                exit_code = None
-        else:
-            view = False
-    if not view:
-        with open(jsonl, "wb") as out, open(errf, "wb") as err:
-            p = subprocess.Popen(cmd, cwd=workdir, env=env, stdout=out, stderr=err, start_new_session=True)
-            try:
-                exit_code = p.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                os.killpg(p.pid, signal.SIGTERM)
-                try:
-                    p.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    os.killpg(p.pid, signal.SIGKILL)
-                    p.wait()
-                exit_code = 124
-    if exit_code in (124, 137) or (exit_code is None and time.time() - started >= timeout):
-        timed_out = True
+    tries = 0
+    while True:
+        tries += 1
+        budget = int(deadline - time.time())
+        msg = header_for(tries) + task_md
+        exit_code, view = run_once(cmd + [msg], env, workdir, nd, a, cfg, view, budget, jsonl, errf, rcfile)
+        timed_out = exit_code in (124, 137) or (exit_code is None and time.time() >= deadline)
+        if timed_out or not transient_failure(exit_code, status_path, a, jsonl, errf):
+            break
+        wait = 5 * 3 ** (tries - 1)       # 5 s, 15 s, 45 s
+        if tries > retries or deadline - time.time() < wait + 120:
+            break
+        reason = transient_reason(jsonl, errf)
+        print(f"mx-pi-run: transient provider/network failure ({reason}); retry {tries}/{retries} in {wait}s",
+              file=sys.stderr, flush=True)
+        with open(os.path.join(nd, "retries.log"), "a" if tries > 1 else "w", encoding="utf-8") as lf:
+            lf.write(f"{mxlib.now()} try={tries} exit={exit_code} reason={reason}\n")
+        time.sleep(wait)
+        for f in (status_path, jsonl, errf, rcfile, os.path.join(nd, ".status.tmp")):
+            if os.path.exists(f):
+                os.remove(f)
 
     st = mxlib.read_json(status_path)
     if mxlib.valid_status(st, a.task_id, a.node_id, a.attempt):
         finish(st["status"], st.get("failure_class", "NONE"))
+    # Receipt fallback: the worker wrote a valid .status.tmp but never renamed it (seen in practice)
+    tmp = mxlib.read_json(os.path.join(nd, ".status.tmp"))
+    if not timed_out and mxlib.valid_status(tmp, a.task_id, a.node_id, a.attempt):
+        tmp["receipt_note"] = "recovered from .status.tmp by launcher"
+        mxlib.atomic_write_json(status_path, tmp)
+        os.remove(os.path.join(nd, ".status.tmp"))
+        finish(tmp["status"], tmp.get("failure_class", "NONE"))
+    # Receipt fallback: no receipt at all, but a report.md exists -> recoverable, not a lost node.
+    # Main reads report.md and decides; it does not need to re-run the whole node.
+    if not timed_out and st is None and os.path.isfile(os.path.join(nd, "report.md")) and os.path.exists(jsonl) and os.path.getsize(jsonl) > 0:
+        mxlib.synth_status(status_path, a.task_id, a.node_id, a.attempt, a.role, "RECEIPT_PROTOCOL",
+                           "worker wrote report.md but no status.json; read report.md and accept or retry")
+        st2 = mxlib.read_json(status_path); st2["artifacts"] = [os.path.join(nd, "report.md")]
+        st2["recommendation"] = "report_only: read report.md; accept it if it meets Acceptance instead of re-running"
+        mxlib.atomic_write_json(status_path, st2)
+        finish("FAIL", "RECEIPT_PROTOCOL")
     if timed_out:
         fc, msg = "CONTEXT_OR_TIMEOUT", f"pi worker exceeded {timeout}s and was terminated"
     elif not os.path.exists(jsonl) or os.path.getsize(jsonl) == 0:
         tail = open(errf, errors="replace").read()[-400:] if os.path.exists(errf) else ""
         fc, msg = "PROVIDER_RUNTIME", f"pi exited ({exit_code}) without output. {tail.strip()}"
+    elif transient_failure(exit_code, status_path, a, jsonl, errf):
+        fc, msg = "PROVIDER_RUNTIME", (f"pi exited ({exit_code}) on a provider/network error after "
+                                       f"{tries - 1} launcher retries: {transient_reason(jsonl, errf)}")
     elif st is not None:
         fc, msg = "RECEIPT_PROTOCOL", "status.json present but identity/fields invalid"
     else:

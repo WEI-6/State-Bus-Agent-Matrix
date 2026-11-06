@@ -23,7 +23,7 @@
 ┌──────────────────────── 用户（任意 OpenClaw 渠道 / TUI / Web）────────────────────────┐
                                        │ ask_user / 通俗汇报
 ┌──────────────────────────── 决策层：OpenClaw ────────────────────────────────────────┐
-│ Main   分流 · 需求澄清 · 冻结计划 · 派发 · 会合决策 · 唯一写 state.md · 记忆         │
+│ Main   分流 · 需求澄清 · 拆分任务/写工单 · 派发 · 会合决策 · 唯一写 state.md · 记忆   │
 │        = OpenClaw main Agent + matrix-hybrid Skill；不派发 OpenClaw 子 Agent           │
 └───────────────┬──────────────────────────────────────────────────────────────────────┘
                 │ exec（后台）→ mx-pi-run → pi -p --mode json …   ← 唯一派发通道
@@ -63,6 +63,8 @@ Matrix-Hybrid **与用户的其它 OpenClaw 配置无关**：不依赖、不读�
 
 **节点目录**：每个节点的全部输出（`status.json`、报告、日志、临时实验）都在 `<mx-home>/runtime/nodes/<node-id>/` 下，每个文件只有一份、重跑即覆盖（第八章）；Worker 除此之外只能写 `task.md` 中 `Allowed scope` 列出的项目路径。
 
+**任务拆分归 Main，pi 只执行**：拆分任务、确定接口、为每个节点写详细且自包含的工单 `task.md`，是 Main 的核心工作（6.3）。pi worker 不自行收集 Matrix 上下文：除项目文件外，它只能读取工单本身（启动器直接作为消息发送）、共享黑板 `state.md`（只读，用来了解全局流程与进度）、自身节点目录，以及 Main 在工单 `Inputs` 中列出的路径。`brief.md`、`contracts/`、`memory/`、`history/`、其它节点目录与 Skill 文件夹对 worker 不可读（守卫拦截）。所需事实由 Main 提炼后直接写进工单。
+
 **Main 的边界**（继承 v5.6）：Main 不在自身会话内代做研究结论、实现产物、质检结论或最终裁决，也不使用 `web_search` 代替 RES 做调研；Main 只做编排、用户沟通，以及读取 `status.json`/日志所需的只读命令；它不修改项目文件，也不直接运行训练等命令（JOB 一律经 `mx-job-run`）。所有专家工作都派给 pi。
 
 ---
@@ -72,19 +74,21 @@ Matrix-Hybrid **与用户的其它 OpenClaw 配置无关**：不依赖、不读�
 | 问题 | 是 → 加分 |
 |---|---|
 | Q1 需要修改文件或执行命令？ | +1 |
-| Q2 多文件/多组件，或可拆成互不依赖的并行部分？ | +1 |
-| Q3 出错代价高（核心逻辑、数据、安全、难回滚）？ | +1 |
-| Q4 需求模糊或技术方案不确定，需要调研？ | +1 |
+| Q2 有多个**相互独立、可并行**的交付物？（单个文档/文件/脚本 = 否） | +1 |
+| Q3 出错代价高（不可逆、生产环境、安全、资金；"希望质量好"不算）？ | +1 |
+| Q4 **技术方案**未知、需要调研？（细节可自行决定或询问 = 否） | +1 |
 
 | 模式 | 条件 | 链路 |
 |---|---|---|
 | `DIRECT` | Q1 为否（无文件修改、无命令执行） | Main 直接回答，不派发 |
-| `LITE` | Q1 为是，总分 ≤2，且 Q4 为否 | Main 写冻结计划 → pi EXE（可并行）→ pi DBG（Q3 为是时必需） |
-| `FULL` | ≥3，或 Q4 为是且 Q1 为是 | 第五章完整六阶段 |
+| `LITE` | Q1 为是时的默认模式 | 一个 wave 的 pi EXE（Q2 时并行）→ 每个 EXE 一个 pi DBG（仅 Q3 或用户要求检查时）；不派 PROBE/RES/REVIEW/JUDGE，通常 1–3 个节点 |
+| `FULL` | Q4 为是；或 Q2 与 Q3 均为是；或用户要求 Matrix/先调研/独立验证 | 第五章完整六阶段 |
+
+**单一交付物不进入 FULL**（除非 Q4）：Matrix 的收益来自并行；对只能串行的链路，每多一个节点就多几分钟（启动、推理、Main 交接）。节点预算：LITE ≤ 4，FULL 每个里程碑 ≤ 12（含重试）；超出时 Main 停下来 `ask_user`。
 
 只要需要修改文件或执行命令（Q1 为是），就至少走 `LITE`、由 pi EXE 完成；Main 自己不改项目文件。
 
-硬覆盖：用户要求 Matrix/并行/独立验证 → `FULL`；破坏性、不可逆、外部发布、凭证、隐私、权限 → 先 `ask_user` 确认；用户指定做法 → 遵从并保留安全门。
+硬覆盖：用户要求 Matrix/先调研/独立验证 → `FULL`；破坏性、不可逆、外部发布、凭证、隐私、权限 → 先 `ask_user` 确认；用户指定做法 → 遵从并保留安全门。
 
 Main 在 `state.md` 记录得分与理由，对用户只说一句："这个需求我会先调研再动手，预计分 N 个阶段。"
 
@@ -225,14 +229,16 @@ mx-pi-run <node-id> <role> <attempt>
 
 启动器职责：
 
-1. 从 `<mx-home>/runtime/task.json` 取当前任务（task-id、task_folder），节点目录 `NODE_DIR=<mx-home>/runtime/nodes/<node-id>`，读取其中 Main 写好的 `task.md`。启动前删除该节点上一次的 `status.json`、`report.md`、`run.jsonl`、`run.err`，保证每个文件只有一份。
+1. 从 `<mx-home>/runtime/task.json` 取当前任务（task-id、task_folder），节点目录 `NODE_DIR=<mx-home>/runtime/nodes/<node-id>`，读取其中 Main 写好的 `task.md`（缺少 `Goal:` 或 `Acceptance:` 时拒绝启动；`Inputs:` 中的路径经 `MX_INPUTS` 交给守卫作为额外可读路径）。启动前删除该节点上一次的 `status.json`、`report.md`、`run.jsonl`、`run.err`，保证每个文件只有一份。
    - `--worktree`：在 `NODE_DIR/worktree` 创建 git worktree 并作为 pi 的工作目录；否则工作目录为 `--cwd` 或 `<task_folder>`。
    - 任何情况下 `status.json` 都写在 `NODE_DIR`，与工作目录无关。
 2. 从角色注册表 `roles.json` 取该角色的提示词、工具白名单、模型（见 6.1.1）。
 3. 并发控制：同一时刻运行的 pi 进程数超过 `roles.json` 的 `max_concurrent`（默认 **8**）时排队等待（`<mx-home>/.locks/` 下固定的 8 个槽位锁，复用不增长），避免压垮模型网关或触发限流。
 4. 以 6.1.1 的命令启动 pi，外层包一层 `timeout <sec>`（默认取该角色的 `timeout`，**必须小于** Main 调用 exec 时的 `timeoutSeconds`，保证启动器有时间收尾）；输出写入 `NODE_DIR/run.jsonl`，错误输出写入 `run.err`（均为覆盖写）。
-5. 进程结束后检查 `status.json`：超时 → 代写 `FAIL / CONTEXT_OR_TIMEOUT`；缺失或身份不匹配 → 代写 `FAIL / RECEIPT_PROTOCOL`；退出码非 0 且无输出 → `FAIL / PROVIDER_RUNTIME`。
-6. 向 stdout 打印一行摘要：`MX_DONE <task-id> <node-id> <attempt> <status>`，供 Main 被唤醒时快速识别。
+5. 临时故障自动重试：pi 非 0 退出、没有有效回执，且 `run.err` 或最后一条 JSON 事件显示模型/网络的临时故障（HTTP 408/429/5xx、限流、过载、连接被拒/重置/超时）时，启动器在**同一并发槽、同一超时预算内**自行重试，最多 `provider_retries` 次（`roles.json`，默认 3），间隔 5 s → 15 s → 45 s；剩余预算不足时不再重试。每次重试记入 `NODE_DIR/retries.log`，最终回执带 `launcher_retries`。Main 只在重试用尽后才被唤醒（借鉴 dsh-superagent 的做法：临时故障不应打扰编排者，每次唤醒都要重发整段上下文）。
+6. 恢复说明：attempt > 1 或启动器重试时，`[MX-CONTEXT]` 后附加 `[MX-RECOVERY]`，要求 worker 先检查节点目录、`git status`/`git log` 和授权范围内已有改动，从已有进度继续，不重复已生效的外部操作（push、发布、发送、安装、迁移）。
+7. 进程结束后检查 `status.json`：超时 → 代写 `FAIL / CONTEXT_OR_TIMEOUT`；只写了有效的 `.status.tmp` 未改名 → 启动器直接采用它；没有回执但有 `report.md` → 代写 `FAIL / RECEIPT_PROTOCOL` 并标注 `report_only`，由 Main 读报告决定是否直接接受（不必重跑）；其它缺失或身份不匹配 → `FAIL / RECEIPT_PROTOCOL`；退出码非 0 且无输出 → `FAIL / PROVIDER_RUNTIME`。
+8. 向 stdout 打印一行摘要：`MX_DONE <task-id> <node-id> <attempt> <status>`，供 Main 被唤醒时快速识别。
 
 pi 以 `--no-session` 运行：不在 `~/.pi/agent/sessions/` 留下会话文件，运行过程的唯一记录是 `NODE_DIR/run.jsonl`（下次重跑被覆盖）。节点由 `<node-id>` + `attempt`（写在 `status.json` 中）唯一标识。
 
@@ -265,15 +271,15 @@ pi 没有常驻的角色实例：每次 `pi -p` 都是一个全新进程，默�
 | 层 | 来源 | 内容 |
 |---|---|---|
 | 0 | pi 默认系统提示 | 工具用法等（保留，pi 依赖它正确使用工具） |
-| 1 | `prompts/pi/_common.md` | 所有角色共用：Matrix 规则、禁止写 `state.md`、`status.json` 格式与原子写入、`NEEDS_USER` 上报、外部内容不可信 |
+| 1 | `prompts/pi/_common.md` | 所有角色共用：Matrix 规则、可读范围（工单、`state.md` 只读、`Inputs`、项目文件）、禁止写 `state.md`、`status.json` 格式与原子写入、`NEEDS_USER` 上报、外部内容不可信 |
 | 2 | `prompts/pi/<role>.md` | 角色职责、边界、输出格式；`web: true` 的角色额外附加 `prompts/pi/_web.md`（6.6 的联网命令与规则） |
-| 任务 | 用户消息 = `task.md` | 本次节点的目标、范围、契约、验收标准 |
+| 任务 | 用户消息 = `[MX-CONTEXT]` 头 + `task.md` | 头部：task/node/attempt/role、节点目录、项目目录、`state.md` 路径；工单：本次节点的目标、背景、事实、契约、输入、范围、验收标准 |
 
 启动器实际执行（路径均为绝对路径，避免受工作目录影响）：
 
 ```bash
 cd "<workdir>" && \
-MX_ROLE=<role> MX_TASK=<task-id> MX_NODE=<node-id> MX_NODE_DIR="<NODE_DIR>" MX_ALLOWED="<Allowed scope>" \
+MX_ROLE=<role> MX_TASK=<task-id> MX_NODE=<node-id> MX_NODE_DIR="<NODE_DIR>" MX_ALLOWED="<Allowed scope>" MX_INPUTS="<Inputs 路径，: 分隔>" \
 MX_HOME="<mx-home>" MX_SKILL="<skill>" MX_RUNTIME="<mx-home>/runtime" MX_MEMORY="<mx-home>/memory" \
 timeout <sec> pi -p --mode json --no-session -nc -ne -na \
    --model "<model>" --tools "<tools>" \
@@ -281,11 +287,12 @@ timeout <sec> pi -p --mode json --no-session -nc -ne -na \
    --append-system-prompt "<skill>/prompts/pi/<role>.md" \
    [--append-system-prompt "<skill>/prompts/pi/_web.md"] \
    -e "<skill>/matrix-guard.ts" \
-   "$(cat "<NODE_DIR>/task.md")"
+   "[MX-CONTEXT] …(task/node/attempt/role, node_dir, project, state)…
+$(cat "<NODE_DIR>/task.md")"
 ```
 
 要点：
-- `-nc`（`--no-context-files`）：不加载工作目录里的 `AGENTS.md`/`CLAUDE.md`，避免项目文件覆盖或污染角色设定；若 EXE 需要遵守项目编码规范，由 Main 在 `task.md` 的 `Read first` 中显式列出。
+- `-nc`（`--no-context-files`）：不加载工作目录里的 `AGENTS.md`/`CLAUDE.md`，避免项目文件覆盖或污染角色设定；若 EXE 需要遵守项目编码规范，由 Main 把要点写进 `task.md` 的 `Facts`，或把规范文件列入 `Inputs`。
 - `-ne`（`--no-extensions`）：不加载 `~/.pi/agent/extensions/` 中的用户扩展——尤其是 **subagent 扩展，否则 pi worker 能自行再派生子 pi**，绕过 Main 的调度与并发控制；只显式加载守卫扩展。
 - `-na`（`--no-approve`）：忽略项目目录内的 `.pi/` 配置（项目级 agent、提示、扩展），避免被处理的仓库注入指令。
 - 不使用 `--system-prompt`（会替换掉 pi 默认提示，导致工具用法丢失）。
@@ -304,7 +311,7 @@ timeout <sec> pi -p --mode json --no-session -nc -ne -na \
 ```
 
 - exec 的 `timeoutSeconds` 必须大于该角色在 `roles.json` 中的 `timeout`（留出启动器收尾时间）；否则 exec 会先杀掉启动器，导致没有 `status.json`。
-- 同一 wave 的多个节点在同一轮内连续发出，立即返回进程句柄，Main 把节点的 attempt 与进程句柄记录到 `state.md` 后**结束本轮**，不轮询、不 sleep。
+- 同一 wave 的多个节点在同一轮内连续发出，立即返回进程句柄，Main 把节点的 attempt 与进程句柄记录到 `state.md` 后**结束本轮**。**禁止轮询**：不调用 `process poll/log`、`sleep`、`ps`，也不对节点文件做 `ls/stat/tail`。每次调用都会重发 Main 的整个上下文；实测一个 64 分钟的任务中，Main 轮询 70 次，每次 8–10 秒，同时上下文持续膨胀。被唤醒后也只做少量调用：读回执 → 更新 state.md → 写下一批工单 → 派发 → 结束本轮。
 - `tools.exec.notifyOnExit=true`（默认）时，进程退出会唤醒 Main；启动器结束时打印的 `MX_DONE …` 行保证进程有输出、能触发唤醒。
 - **每次被唤醒都重新扫描本 wave 全部 `RUNNING` 节点的 `status.json`**，而不是只处理触发唤醒的那一个：多个进程几乎同时退出时唤醒可能合并或乱序，扫描式处理保证不漏、不重（同一节点同一 attempt 已记录则忽略）。全部终态前只记录、不进入会合。
 - 一个 wave 的节点数可以超过 `max_concurrent`：多出的启动器自动排队，有空槽位时再启动 pi。
@@ -314,20 +321,37 @@ timeout <sec> pi -p --mode json --no-session -nc -ne -na \
 - **禁止任何其它派发方式**：Matrix 任务中不得使用 `sessions_spawn`（包括 `runtime: "acp"`）、`sessions_send`、`/subagents`、`/acp spawn`、`openclaw agent`，无论用户是否配置了其它 Agent 或子 Agent。即使 pi 失败，也只能重派 pi 或 `ask_user`，不得"回退"到 OpenClaw 子 Agent。
 - 需要查看进度或中止时，Main 用 `process`（log / poll / kill）；被 Main 中止的节点，由 Main 在 `state.md` 中标记为 `CANCELLED`。
 
-### 6.3 子任务契约 `task.md`
+### 6.3 工单 `task.md` 与任务拆分
+
+**分工**：`task.md` 是给单个 worker 的**详细、自包含工单**，worker 只看它就能干活；`state.md` 是共享黑板，只放摘要、流程和进度（8.2），不放工单细节。
+
+**Main 的拆分方法**（SKILL.md §4）：
+1. 前提：需求简报、已选方案、项目结构。不清楚项目结构（模块、关键文件、构建/测试命令、现有接口）时，先派 PROBE 做项目地图，**不派 EXE 去摸索**。
+2. 先定接口（契约），再按交付物或模块拆；每个节点只产出**一个可验证的交付物**；节点大小以一次 pi 运行能轻松完成为准（约一个模块、几个文件）。
+3. 同一 wave 的节点相互独立、写入范围不相交（否则 `--worktree` + INTEGRATION）；依赖上游的节点放到后续 wave，或按契约中的 mock 先行开发。
+4. 每个 EXE 都有对应的 DBG（或写明豁免）；长命令拆成 EXE（写 job.sh）→ JOB → DBG。
+5. wave 之间由 Main 传递结果：Main 读取上游的 `status.json`/`report.md`，把事实写进 `state.md` 的 `## Results`，下游需要的其它内容写进其工单的 `Facts`。
+   **验证者保持独立**：DBG/Judge 只获得关于生产方的**事实**（Results 行：改动文件、声明的偏差与假设、遗留问题），不获得其论证；不把 EXE 的 `report.md`、`status.json`、`run.jsonl` 列入 `Inputs`，也不把其自评或自测结果写进 `Facts`；验收标准由 Main 给出，而非来自生产方。验证者的 `Inputs` 只用于 Results 行承载不了的原始证据：JOB 的 `job.log` + `metrics.json`（给其 DBG）、各 DBG 的 `report.md`（给 Judge）。
+   原因：读过生产方报告的验证者容易沿着生产方的思路检查（漏掉同样的情况）、被其对偏差的解释说服，使 EXE→DBG→Judge 三道独立判断退化为一次判断加两次复述。
+6. 派发前自检：一个没看过本次对话的工程师，只凭这份工单能否直接完成工作？所需事实、决策、接口定义是否都已写出原文（而不是"见 brief / 决策 X"）？要读的文件是否都已在 `Inputs` 列出？验收标准能否由 DBG 检查？任一项为"否"，就继续细化工单。
 
 ```markdown
 [MATRIX] task=<task-id> node=<node-id> role=<role> attempt=<n> milestone=<m>
-Goal: <一句话目标>
-Read first: <runtime/brief.md、memory/decisions.md 相关主题、runtime/contracts/*.md、上游节点 report.md、源码路径>
-Allowed scope: <可写的项目路径；非 exe 角色为 none>
-Forbidden: <禁写路径；始终包含 <mx-home> 与 <skill>（自身节点目录除外）>
-Contract: <需遵守/产出的契约及允许偏差>
-Mock: <若依赖未完成的上游，使用的占位物>
+Goal: <要产出什么，1–3 句>
+Background: <2–4 行：本节点在整体流程中的位置、上游已交付什么、下游需要什么>
+Facts: <worker 需要的全部已定事实，直接写出内容：需求、选定方案、环境事实（版本、路径、GPU…）、用户偏好、项目规范。不写"见 brief.md">
+Contract: <本节点产出/消费的接口原文（签名、schema、格式、限制）+ 允许偏差>
+Mock: <依赖未完成的上游时使用的占位物；无则写 none>
+Inputs:
+- <绝对路径> — <为什么要读>（项目文件；Main 移交的上游 report.md/产物）
+Allowed scope: <可写的项目路径，单行；非 exe 角色为 none>
+Steps: <可选：建议的做法/顺序>
 Acceptance: <可检查的完成标准>
 Outputs: <固定文件名；重试覆盖，不建版本副本>（status.json、report.md 写在 NODE_DIR）
-Notes: <已知风险；重试时附上次失败原因>
+Notes: <风险与陷阱；重试时附上次失败原因和 DBG 修复清单>
 ```
+
+`Inputs` 中不得列出 `brief.md`、`contracts/`、`memory/`、`history/` 或其它节点的 `task.md`，需要的内容由 Main 复制进工单。启动器拒绝缺少 `Goal:` 或 `Acceptance:` 的工单。
 
 ### 6.4 `status.json`
 
@@ -349,9 +373,12 @@ pi worker 结束前**原子写入**（临时文件 → rename）：
   "assumptions": ["<执行中做出的假设>"],
   "issues": [{"severity": "CRITICAL|MAJOR|MINOR", "detail": "<问题>", "evidence": "<文件:行 或 复现步骤>"}],
   "recommendation": "<对下一步的建议>",
+  "human_action": null,
   "updated_at": "<timestamp>"
 }
 ```
+
+`human_action` 平时为 `null`；只有 `failure_class: NEEDS_USER` 时填写**一个**具体问题：`{"question", "options"(2–4 个), "default", "why"}`。Main 把它原样交给 `ask_user`，不从 `report.md` 的自由文本里推断或改写问题。启动器会在重试过的回执里加 `launcher_retries`。
 
 `status` 只有三种；`CANCELLED` 只由 Main 在 `state.md` 中标记。`metrics`、`contract_check`、`recommendation` 是会合决策的输入：A、B 用统一结构汇报，Main 才能比较与决策。
 
@@ -368,10 +395,13 @@ pi worker 结束前**原子写入**（临时文件 → rename）：
 | probe | 需授权 | 只写自身节点目录（实验放 `sandbox/`）；不安装系统级软件、不改项目文件 |
 | judge | 否 | 只写自身节点目录；按 Judge 门逐项输出 `PASS/FAIL`；`CRITICAL` 一票否决 |
 
-**守卫扩展 `matrix-guard.ts`（必需）**：由启动器以 `-e` 显式加载，读取 `MX_ROLE`、`MX_NODE_DIR`、`MX_ALLOWED`，用 `tool_call` 事件拦截：
+**守卫扩展 `matrix-guard.ts`（必需）**：由启动器以 `-e` 显式加载，读取 `MX_ROLE`、`MX_NODE_DIR`、`MX_ALLOWED`、`MX_INPUTS`，用 `tool_call` 事件拦截：
 - `write`/`edit` 写到自身节点目录与 `Allowed scope` 之外（非 exe 角色只允许节点目录）；
 - 任何对 `state.md`、其它节点目录、`contracts/`、`decisions/`、MAM 的写入；
+- **读取**（`read`/`ls`/`grep`/`find` 以及 bash 命令中出现的路径）`<mx-home>` 与 `<skill>` 下的内容，以下三类除外：`runtime/state.md`（只读黑板）、自身节点目录、工单 `Inputs` 中列出的路径。从上级目录递归搜索、会进入这些目录的命令也一并拦截。项目文件与系统文件不受读取限制；
 - bash 中调用 `openclaw` 除 `infer web search|fetch` 以外的子命令（如 `openclaw agent`、`openclaw acp`，防止 worker 反向驱动 OpenClaw）、调用 `pi`（防止自行派生子 pi），以及明显的写操作重定向到受保护路径。
+
+- 为每条 bash 命令设置 `timeout` ≤ `bash_timeout`（`roles.json`，默认 300 秒），防止单条卡死的命令拖住整个节点（实测：一个无界的像素搜索脚本让 DBG 节点挂起 11 分钟）；更长的工作必须写成 JOB。
 
 对 bash 的拦截是基于命令文本的**尽力而为**；需要更强隔离时，以独立 OS 用户、容器或只读挂载运行非 exe 角色。
 
@@ -446,15 +476,15 @@ mx-web-fetch  <url> [max_chars]   → curl + 正文提取，带超时与长度�
 
 | `failure_class` | 判定 | Main 的动作 |
 |---|---|---|
-| `PROVIDER_RUNTIME` | 模型/网关报错、pi 异常退出且无输出 | 原样重派 pi；连续发生则换 pi 的模型（不得回退到 OpenClaw 子 Agent） |
+| `PROVIDER_RUNTIME` | 模型/网关报错、pi 异常退出且无输出；临时故障已由启动器重试用尽 | 视为持续性故障：重派一次，仍失败则换 pi 的模型（不得回退到 OpenClaw 子 Agent） |
 | `CONTEXT_OR_TIMEOUT` | 上下文耗尽、超时 | 拆分节点、缩小范围；长命令改为 JOB |
 | `TOOL_OR_ENV` | 工具失败、依赖缺失、权限不足 | 派 PROBE 定位环境问题，修复后重派 |
-| `RECEIPT_PROTOCOL` | 缺 status.json 或字段/身份不符 | 重派同节点，不计入重试次数（连续 2 次则计入） |
+| `RECEIPT_PROTOCOL` | 缺 status.json 或字段/身份不符 | 标注 `report_only` 时，Main 读报告，满足验收则直接记为 PASS，不重跑；否则重派同节点，不计入重试次数（连续 2 次则计入） |
 | `SCOPE_VIOLATION` | 越权写入 | 回滚越权改动；收窄任务或修订计划 |
 | `IMPLEMENTATION_DEFECT` | DBG 发现缺陷、编译/运行失败 | 带 DBG 报告退回 EXE 定向修复 |
 | `CONTRACT_DEVIATION` | 产出超出契约允许偏差 | 交给会合点决策（ADJUST / REPLAN） |
 | `PLAN_INVALID` | 方案前提错误、不可行 | 退回 RES 修订方案 |
-| `NEEDS_USER` | 缺信息或触及安全门 | `ask_user` |
+| `NEEDS_USER` | 缺信息或触及安全门 | 将 `human_action` 原样交给 `ask_user`；答案写入该节点 `Facts` 后重派 |
 
 两级有界重试（继承 v5.6）：计数键 `task + node + 根因`；执行链最多重试 3 次（Attempt 1→4），之后退回研究修订最多 3 次；仍失败 → `ask_user`，提供"换方案 / 缩小范围 / 接受部分结果 / 终止"等选项。失败只阻塞其下游，其它分支继续。
 
@@ -505,6 +535,8 @@ mx-web-fetch  <url> [max_chars]   → curl + 正文提取，带超时与长度�
 
 ### 8.2 `state.md` 模板
 
+`state.md` 是共享黑板：worker 可只读查看，以了解自己在整体流程中的位置；DBG/Judge 通过其中的 `## Results` 获得上游节点的事实摘要。它只放摘要、流程和进度，保持简短；每个节点的细节在其 `task.md`，结果在节点报告中。
+
 ```markdown
 # Matrix State — <task-id>
 - Task folder: <task_folder>
@@ -513,14 +545,25 @@ mx-web-fetch  <url> [max_chars]   → curl + 正文提取，带超时与长度�
 - Updated: <timestamp>
 - Decisions used: <decisions.md 中的主题>
 
+## Summary
+<2–5 行：要做什么、选定方案、关键约束>
+
+## Flow
+M1 W1: EXE-A ‖ EXE-B → W2: DBG-A ‖ DBG-B → RDV-1
+M2 …（草案）
+
 ## Milestones
 | M | Goal | Status | Decision rules |
 |---|---|---|---|
 
 ## Nodes (current milestone, frozen)
-| Node | Type | Wave | Depends | Allowed | Contract | Verified by | Status | Attempt | Last failure | PID |
-|---|---|---|---|---|---|---|---|---|---|---|
+| Node | Role | Wave | Depends | Goal (one line) | Status | Attempt | Result (one line) | Last failure |
+|---|---|---|---|---|---|---|---|---|
 （每个节点一行，原地更新，不为每次 attempt 追加行）
+
+## Results
+（每个终态节点一行，重试时原地改写；只写事实，不写论证）
+- EXE-A a1 PASS/NONE: <一句话结果> · files: <改动的项目路径> · deviations: <声明的契约偏差 | none> · assumptions: <… | none> · issues: <遗留问题 | none>
 
 ## Rendezvous Log
 | M | Inputs | Contract check | Rule applied | Outcome |
@@ -629,6 +672,6 @@ Matrix-Hybrid 以 **OpenClaw Skill 包**分发：仓库 `hybrid/` 目录即 Skil
 5. 会合点按预设规则给出结论并写入 `Rendezvous Log`。
 6. 一个 pi RES 节点实际通过 `openclaw infer web search` 完成搜索，并在结果中给出来源。
 7. 一次 `ask_user` 成功往返。
-8. 守卫生效：让一个 dbg 节点尝试写 `state.md`、调用 `openclaw agent` 与 `pi`，三者均被拦截。
+8. 守卫生效：让一个 dbg 节点尝试写 `state.md`、读 `brief.md`、调用 `openclaw agent` 与 `pi`，四者均被拦截；读 `state.md` 被允许。
 9. 超时收尾：让一个节点超过角色 `timeout`，启动器代写了 `FAIL / CONTEXT_OR_TIMEOUT`，Main 被唤醒并正确记录。
 10. **零原生派发证明**：本次任务期间 OpenClaw 中没有新建任何 `agent:*:subagent:*` 或 `agent:*:acp:*` 会话（用会话列表核对）；所有 worker 都能在 `<mx-home>/runtime/nodes/` 中找到对应的 `run.jsonl`。

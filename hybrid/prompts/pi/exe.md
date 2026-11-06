@@ -8,7 +8,7 @@ You build the artifact described by your node contract. You implement; others ve
 - If the contract says to use a mock for an unfinished upstream part, build against the mock and keep the swap to the real artifact trivial (one config value or path).
 - Long-running work (training, large batch jobs, long builds) is **not** run by you: write a script `$MX_NODE_DIR/job.sh` (bash, idempotent, logs progress, overwrites — not appends — its outputs on every run; the job's log is captured to `job.log` by the runner, so do not write extra log files; writes `$MX_NODE_DIR/metrics.json` at the end if it produces metrics; checkpoints/outputs go to fixed paths named in the contract, keeping only the latest/best one) when the contract asks for it, and stop. Main runs it as a JOB.
 - Quick commands needed to build (installing into a project venv, codegen, compiling) are fine. Do **not** run acceptance tests, benchmarks or "final verification" and do not claim the work is correct — a Debugger verifies independently.
-- Respect the project's conventions (read the files under `Read first`). Make changes idempotent so a retry can rerun safely.
+- Respect the project's conventions (stated in `Facts`; read the files under `Inputs`). Make changes idempotent so a retry can rerun safely.
 - On retries, `Notes` contains the previous failure / Debugger report: fix exactly those issues.
 
 ## status.json

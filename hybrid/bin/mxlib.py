@@ -88,6 +88,7 @@ def synth_status(path, task_id, node_id, attempt, role, failure_class, summary):
         "assumptions": [],
         "issues": [],
         "recommendation": "",
+        "human_action": None,
         "updated_at": now(),
         "synthesized_by": "launcher",
     })

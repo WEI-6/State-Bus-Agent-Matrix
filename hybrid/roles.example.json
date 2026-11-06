@@ -2,6 +2,8 @@
   "version": "hybrid-1",
   "max_concurrent": 8,
   "history_days": 7,
+  "bash_timeout": 300,
+  "provider_retries": 3,
   "view": "tmux",
   "view_popup": false,
   "view_popup_cmd": "gnome-terminal -- tmux attach -t {session}",
